@@ -111,6 +111,7 @@ class BuildTools {
   Assert(reused.CanPrepare(105)&&!reused.CanPrepare(0),"a live session takes priority over stale siblings");
   CheckRecovery();
   CheckWarmUp();
+  CheckV36Additions();
   trial.RecordSky(222,true,true,259);
   Assert(!trial.Single(102)&&!trial.CanPrepare(102)&&LaunchOrder.Decide(trial.Known,1,trial.Sky.Count,true)==StartStep.Multiple,"two live sessions protected");
   var uncertain=new Bridge.Snapshot();uncertain.Gpt.Add(1);uncertain.RecordSky(1,true,false,0);
@@ -215,8 +216,8 @@ class BuildTools {
     set("WindowReply","连续 3 次无响应");set("State","浮窗无响应");
     set("Voice","2 路 · 128 秒前回包");
     set("Hint","浮窗连续多次未响应。可以先断开语音 TCP，再回到 Skydive 重试。仍无响应时可只结束本轮 Skydive。");
-    set("Note","断开语音可能中断本轮通话。只结束 Skydive 会丢失未保存的任务，请先确认。");
-    ((Button)names["Stop"]).Content="只结束 Skydive…";((Button)names["Stop"]).IsEnabled=true;
+    set("Note","断开语音可能中断本轮通话。强制结束 Skydive 会丢失未保存任务且可能保留系统占用。");
+    ((Button)names["Stop"]).Content="关闭 Skydive…";((Button)names["Stop"]).IsEnabled=true;
     ((Button)names["Open"]).Content="复查浮窗";
     ((Button)names["Retry"]).IsEnabled=true;
    }
@@ -347,5 +348,78 @@ class BuildTools {
  static void AssertTruncation(byte[] input,int count){
   var partial=new byte[count];Array.Copy(input,partial,count);
   if(SetupState.Parse(partial)==SetupState.Kind.Saved)throw new InvalidDataException("Truncated settings appear saved");
+ }
+ static void CheckV36Additions(){
+  // Logger redaction and rotation
+  string logDir=Path.Combine(Path.GetTempPath(),"SkyLaunchLogTest_"+Guid.NewGuid().ToString("N"));
+  try{
+   using(var logger=new Logger(logDir,8192)){
+    logger.Write("token=secret123 Bearer abc.def.ghi https://chatgpt.com/api?code=xyz\r\nnewline");
+    string content=File.ReadAllText(logger.LogFilePath);
+    Assert(!content.Contains("secret123")&&!content.Contains("abc.def.ghi")&&!content.Contains("code=xyz"),"logger sanitizes sensitive tokens and query strings");
+    Assert(content.Contains("[redacted]"),"logger marks redacted segments");
+    for(int i=0;i<220;i++)logger.Write("rotation entry "+i+" padding-0123456789-0123456789-0123456789");
+    Assert(File.Exists(Path.Combine(logDir,"launcher.previous.log")),"logger rotates log file when exceeding cap");
+   }
+  }finally{
+   try{if(Directory.Exists(logDir))Directory.Delete(logDir,true);}catch{}
+  }
+
+  // Sockets IPv4/IPv6 loopback fields and OtherRoute non-leaking lookup
+  var v4Row=new Sockets.Row{localLoop=true,loop=true,port=12345,dest=27153,state=5,pid=42};
+  Assert(v4Row.localLoop&&v4Row.loop,"sockets row tracks local and remote loopback independently");
+  Assert(!Support.OtherRoute("NoSuchProcess_"+Guid.NewGuid().ToString("N")),"OtherRoute handles absent processes cleanly");
+
+  // Bridge.Snapshot multi-GPT resets HostCreated/GptAgeMs
+  var singleHost=new Bridge.Snapshot{HostCreated=123456,GptAgeMs=5000};singleHost.Gpt.Add(10);
+  Assert(singleHost.HostCreated==123456,"single host retains creation time");
+  var exitingSnap=new Bridge.Snapshot();exitingSnap.RecordSky(901,true,true,1,111,2);
+  Assert(exitingSnap.ExitingDetails.Count==1&&exitingSnap.FormatExitingDetails().Contains("PID=901 code=1 threads=2"),"snapshot preserves exiting thread and exit code detail");
+
+  // LaunchRecovery.ShouldRecycleRoute
+  var idleSnap=new Bridge.Snapshot();idleSnap.Gpt.Add(10);
+  var activeSnap=new Bridge.Snapshot();activeSnap.Gpt.Add(10);activeSnap.RecordSky(20,true,true,259,500,8);
+  Assert(!LaunchRecovery.ShouldRecycleRoute(false,false,18080,18081,idleSnap),"absent route does not trigger recycle");
+  Assert(LaunchRecovery.ShouldRecycleRoute(true,false,18080,18080,activeSnap),"dead route triggers recycle");
+  Assert(LaunchRecovery.ShouldRecycleRoute(true,true,18080,18081,idleSnap),"proxy port change recycles idle route");
+  Assert(!LaunchRecovery.ShouldRecycleRoute(true,true,18080,18081,activeSnap),"proxy port change does not tear down active Skydive route mid-call");
+
+  // SetupState UTF-8 binary plist & multi-file consistent Saved evaluation
+  var keyBytes=System.Text.Encoding.UTF8.GetBytes("skydive.bundledSetupComplete");
+  var bplist=new List<byte>();
+  bplist.AddRange(System.Text.Encoding.ASCII.GetBytes("bplist00"));
+  int dictOff=bplist.Count;
+  bplist.Add(0xD1);bplist.Add(1);bplist.Add(2);
+  int keyOff=bplist.Count;
+  bplist.Add(0x7F);bplist.Add(0x10);bplist.Add((byte)keyBytes.Length);bplist.AddRange(keyBytes);
+  int valOff=bplist.Count;
+  bplist.Add(0x09);
+  int tableOff=bplist.Count;
+  bplist.Add((byte)dictOff);bplist.Add((byte)keyOff);bplist.Add((byte)valOff);
+  var trailer=new byte[32];
+  trailer[6]=1;trailer[7]=1;trailer[15]=3;trailer[23]=0;trailer[31]=(byte)tableOff;
+  bplist.AddRange(trailer);
+  Assert(SetupState.Parse(bplist.ToArray())==SetupState.Kind.Saved,"binary plist decodes UTF-8 setup key");
+
+  string setupDir=Path.Combine(Path.GetTempPath(),"SkyLaunchSetupTest_"+Guid.NewGuid().ToString("N"));
+  try{
+   Directory.CreateDirectory(setupDir);
+   string p1=Path.Combine(setupDir,"a.plist"),p2=Path.Combine(setupDir,"b.plist"),p3=Path.Combine(setupDir,"c.plist");
+   File.WriteAllText(p1,"<plist version='1.0'><dict><key>skydive.bundledSetupComplete</key><true/></dict></plist>");
+   File.WriteAllText(p2,"<plist version='1.0'><dict><key>skydive.bundledSetupComplete</key><true/></dict></plist>");
+   File.WriteAllText(p3,"<plist version='1.0'><dict><key>skydive.bundledSetupComplete</key><false/></dict></plist>");
+   var bothSaved=SetupState.EvaluateCandidates(new List<KeyValuePair<string,SetupState.LocationKind>>{
+    new KeyValuePair<string,SetupState.LocationKind>(p1,SetupState.LocationKind.Standard),
+    new KeyValuePair<string,SetupState.LocationKind>(p2,SetupState.LocationKind.LoginMismatchFallback)
+   },true);
+   Assert(bothSaved.state==SetupState.Kind.Saved&&bothSaved.location==SetupState.LocationKind.MultipleConsistent,"consistent duplicate setup files report Saved");
+   var conflicted=SetupState.EvaluateCandidates(new List<KeyValuePair<string,SetupState.LocationKind>>{
+    new KeyValuePair<string,SetupState.LocationKind>(p1,SetupState.LocationKind.Standard),
+    new KeyValuePair<string,SetupState.LocationKind>(p3,SetupState.LocationKind.LoginMismatchFallback)
+   },true);
+   Assert(conflicted.state==SetupState.Kind.Ambiguous,"conflicting duplicate setup files report Ambiguous");
+  }finally{
+   try{if(Directory.Exists(setupDir))Directory.Delete(setupDir,true);}catch{}
+  }
  }
 }

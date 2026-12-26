@@ -1,14 +1,28 @@
 # 分流组件与网络权限
 
-[返回启动器说明](../README.md)
+[返回启动器说明](../README.md) · [故障排查与回滚](troubleshooting.md)
 
 启动器使用 Windows 当前启用的本机代理。它不会修改系统代理、全局 DNS、路由表或 Clash 配置，也不会安装证书。**启用分流仍需管理员确认。** ProxyBridge 会加载 [WinDivert 网络驱动](https://reqrypt.org/windivert-doc.html)。该驱动有能力处理系统流量，规则按进程名筛选，不能提供进程级安全隔离。只需要查看状态时，使用 `--inspect` 即可。
 
+## 替代分流方案评估
+
+结合对 ChatGPT / OpenAI.Codex Windows 桌面安装包的只读检查，已评估以下常见替代方案：
+
+| 方案 | 可行性与结论 |
+| --- | --- |
+| **环境变量（`HTTPS_PROXY` / `ALL_PROXY`）** | `FoundationNetworking.dll` 与 `SkydiveRTC.dll` 内含代理字符串，但官方由 ChatGPT 通过 Windows AppX 激活入口拉起 `Skydive.exe`，无法从外部在不改动宿主环境的前提下稳定注入，且 WebRTC UDP 媒体流不受 HTTP 代理环境变量覆盖。 |
+| **DLL 注入 / API Hook / 篡改官方包** | 违反安全边界，破坏 OpenAI 数字签名且会在 Microsoft Store 更新时失效，**明确排除**。 |
+| **Clash 全局 TUN 模式** | 会接管整机全部流量，影响 GPT、Codex 及其他应用，不符合“仅限 Skydive”的需求，**明确排除**。 |
+| **Proxifier 等商业软件** | 需付费或受试用期限制，不符合零商业依赖要求，**明确排除**。 |
+| **WinDivert + ProxyBridge 4.4.0 便携版 + 本地 SNI/语音中继（当前）** | 免费开源、免安装常驻服务、规则限定于 `Skydive.exe` 指定端口，经本机代理精准转发。代价是仍需 UAC 提权及内核驱动，底层数据包过滤在退出后通过 `sc.exe stop WinDivert` 卸载。 |
+
+结论：在不修改官方程序、不开全局 TUN、不使用付费软件的前提下，当前“限定进程便携分流 + 本机异步中继”仍是可验证的最小侵入方案；3.6.0 已将中继全面升级为异步 I/O 并补齐半关闭排空与连接回收，降低网络层引发卡死的概率。
+
 ## 准备条件
 
-1. 使用 Windows x64 和 Clash Verge。系统代理应指向本机 `127.0.0.1` 或 `localhost` 的监听端口，监听进程名为 `verge-mihomo`。为同时支持 HTTP CONNECT 和 SOCKS5，请使用已有的混合端口。启动器不会替你开启代理或 TUN。
+1. 使用 Windows x64 和 Clash Verge。系统代理应指向本机 `127.0.0.1` 或 `localhost` 的监听端口，监听进程名为 `verge-mihomo` 或 `verge-mihomo-alpha`。为同时支持 HTTP CONNECT 和 SOCKS5，请使用已有的混合端口。启动器不会替你开启代理或 TUN。
 2. 将构建出的 `SkydiveLauncher.exe` 放在可信且其他普通用户不可改写的目录。紧邻它新建 `Network` 子目录。不要从陌生网盘获取驱动，也不要混用多个版本。
-3. 从下方上游发布页取得对应的 64 位文件并保留适用的许可说明。启动器不负责下载和安装。只需以下四个文件，不能直接把整个安装包解压到 `Network`。
+3. 从下方上游发布页取得对应的 64 位文件并保留适用的许可说明。启动器不负责下载和安装。只需以下四个文件：
 
 | 上游 | 版本与文件 |
 | --- | --- |
@@ -24,18 +38,18 @@ Network/
   WinDivert64.sys
 ```
 
-另允许 `ProxyBridge-LICENSE.txt`、`WinDivert-LICENSE.txt` 及启动器自动生成的 `Skydive.pbprofile`。不要添加其他子目录、链接或可执行文件。分流准备过程会更新同名配置，请勿在此目录存放自己的配置。
+另允许 `ProxyBridge-LICENSE.txt`、`WinDivert-LICENSE.txt` 及启动器自动生成的 `Skydive.pbprofile`。不要添加其他子目录、链接或可执行文件。
 
 ## 启动前核对
-
-在启动器所在目录运行以下只读检查。
 
 ```powershell
 Get-ChildItem -LiteralPath .\Network -File | Get-FileHash -Algorithm SHA256
 .\SkydiveLauncher.exe --verify | Out-Host
 ```
 
-[Route.cs](../src/Route.cs) 内置的 SHA-256 如下。校验用于确认文件版本，不能保证上游软件没有缺陷。若摘要不匹配、UAC 发布者异常或系统阻止加载，请停止操作，保留系统原有安全设置。
+3.6.0 的 `--verify` 除校验四个文件 SHA-256 与上游监听外，还会向本机回环代理发送一次纯本地 SOCKS5 `UDP ASSOCIATE` 握手（不发任何外网包，立刻关闭），报告 Clash 混合端口是否宣告支持 UDP 转发。
+
+[Route.cs](../src/Route.cs) 内置 SHA-256：
 
 | 文件 | SHA-256 |
 | --- | --- |
@@ -44,37 +58,26 @@ Get-ChildItem -LiteralPath .\Network -File | Get-FileHash -Algorithm SHA256
 | `WinDivert.dll` | `C1E060EE19444A259B2162F8AF0F3FE8C4428A1C6F694DCE20DE194AC8D7D9A2` |
 | `WinDivert64.sys` | `8DA085332782708D8767BCACE5327A6EC7283C17CFB85E40B03CD2323A90DDC2` |
 
-`--verify` 也会核对当前本机代理监听。启动时如发现其他来源的 WinDivert、正在运行的其他分流工具或端口冲突，程序会暂停。启动器本身以普通权限运行，分流需要对 `ProxyBridge_CLI.exe` 确认 UAC。此版本预期发布者为 Sourav Kalal。
-
 ## 哪些连接会走分流
 
-规则只为名为 `Skydive.exe` 的进程配置，排除回环目标。没有给 ChatGPT、浏览器或其他进程添加代理规则。已建立的连接不会迁移。本机需留出 TCP 27153、34010 及 UDP 34011 端口。
+规则只为名为 `Skydive.exe` 的进程配置，排除回环目标。本机需留出 TCP `27153`、`34010` 及 UDP `34011` 端口。
 
 | 目标端口 | 处理方式 |
 | --- | --- |
-| TCP 443 | 转给本机中继，再通过 Clash 的 HTTP CONNECT 转发。普通 TLS 请求需匹配许可域名，语音备用通道需匹配公开地址清单 |
+| TCP 443 | 转给本机异步中继，再通过 Clash 的 HTTP CONNECT 转发。普通 TLS 请求需匹配许可域名，语音备用通道需匹配公开地址清单 |
 | TCP 3478、5349 | 转给本机 Clash 的 SOCKS5 端口 |
-| UDP 443、3478、5349、19302–19309 | 转给本机 Clash 的 SOCKS5 端口，转发效果取决于上游支持 |
+| UDP 443、3478、5349、19302–19309 | 转给本机 Clash 的 SOCKS5 端口，转发效果取决于上游节点与代理模式 |
 
-[Relay.cs](../src/Relay.cs) 在回环接口监听，检查连接来源并从 TLS 初始握手读取服务器名。它不会解密会话内容。[VoiceRanges.txt](../src/VoiceRanges.txt) 来自 [OpenAI 语音地址清单](https://openai.com/chatgpt-voice.json) 的 2026-12-11 快照，包含 859 个唯一 IPv4 /32 地址。清单编译进程序，不会自动刷新。上游地址可能变化，详见 [OpenAI 网络建议](https://help.openai.com/en/articles/9247338-network-recommendations-for-chatgpt-errors-on-web-and-apps)。
+### 3.6.0 异步中继与半关闭行为
 
-## 语音连接与浮窗
+- **全链路追踪与异步 I/O**：中继改为 `Task` + `CancellationToken` 全异步管线，同时追踪客户端与上游两端 Socket。采用原子槽位计数（默认上限 `128`），消除 `SemaphoreSlim` 释放竞态与 `async void` 漏错。
+- **双向 TCP 半关闭（Half-Close）**：任意一端发送 `FIN`（读返回 `0`）时，中继向对端发送 `Shutdown(SocketShutdown.Send)` 并启动有界排空窗口（客户端发起的半关闭最长等待 `10` 秒以确保延迟响应完整送回；服务端发起的半关闭最长等待 `0.5` 秒并立即移出活跃语音列表，避免已断开隧道滞留）。若对端异常挂起则超时回收。
+- **TCP Keep-Alive**：隧道建立后清除短读超时（避免静音期间误断开），并启用系统级 TCP Keep-Alive（空闲 20s，间隔 5s）。
+- **源校验缓存**：`Route.SessionForSource` 对 `Bridge.Inspect()` 增加 350ms 短缓存并对 `ProxyBridge_CLI.exe` 路径做一次验证后复用，避免突发连接风暴频繁枚举进程表。
+- **崩溃与会话结束兜底**：`SessionEnding`、`UnhandledException` 与 `Dispose` 均触发幂等的 `EmergencyStopRoute()`，立即关闭本机中继与分流子进程。
 
-面板只把当前中继接管、命中语音清单的 TCP 443 通道计入「语音 TCP」。显示的收发间隔从仍在线的通道分别取最近一次，两个时间可能来自不同通道。回包只表明传输发生过，不能证明语音已经识别。静音、UDP、未命中清单或在启用分流前就已建立的连接都可能没有可见回包。
+## 退出与清理
 
-「断开语音…」需要手动确认。启动器先记录这一轮的连接，再核对当前 Skydive 和本机中继。只关闭确认前已存在且仍属于这轮的语音 TCP 通道。确认期间新建的连接会保留。此操作不会关闭控制连接、重置网卡、重配蓝牙或禁用麦克风。重连由 Skydive 自身处理。若界面还能操作，可在应用内点 Retry 或麦克风。
-
-程序在后台检查当前 Skydive 的可见窗口是否响应。每次对一个窗口线程最多等待约 300 毫秒，最多检查 4 个线程。收起面板后会停止轮询音频设备。设备查询慢时只保留一个待返回的请求。日志可能包含窗口超时和恢复、设备查询延迟、通道关闭时间、语音通道数量与最近收发间隔。间隔为 -1 表示未观察到对应方向的数据。日志不保存音频、消息内容或网络载荷。
-
-## 会话退出后的清理
-
-观察到刚才唯一的活动 Skydive 进入退出状态后，启动器会记下当时属于它的语音 TCP 连接。稍后再次核实进程号、创建时间和退出状态。如果没有其他活动会话，并且中继仍是原来的中继，才关闭之前记下的连接。期间新开的通道会保留。无法确定归属时跳过清理。
-
-若同一个旧进程仍在退出，启动器会额外检查一次录音会话，必要时发出托盘提醒。此操作只读状态。不重启系统服务，不打开麦克风，不关闭其他应用。桌面捕获接口仅在用户选择检测时由独立进程申请，分流本身不会执行该检测。
-
-## 退出与故障排查
-
-- 优先在 Skydive 内正常结束会话，再从面板选择「退出启动器」。右上角 × 仅隐藏面板。
-- 识别到匹配的临时驱动时，启动器会询问是否同时停止。选择「是」后，程序先退出本次分流，再核对服务路径、类型、状态及相关进程，符合条件才请求 Windows 的 `sc.exe` 停止驱动。选择「否」或拒绝 UAC 后，驱动可能继续驻留。详见 [DriverCleanup.cs](../src/DriverCleanup.cs)。
-- ProxyBridge 可能添加指向自身的 Windows 防火墙入站规则，退出后仍可能保留。启动器不自动删除防火墙规则。如需检查，可在「高级安全 Windows Defender 防火墙」的入站规则中核对完整程序路径和网络配置文件。
-- 如果无线网络和蓝牙同时掉线，先退出分流，记录时间并核对 Windows 系统日志中的 USB、蓝牙与 WLAN 事件。单凭掉线与启动时间接近，无法确定原因。
+- 优先通过 Skydive 界面退出，或使用面板 **「关闭 Skydive…」**（先释放语音 TCP 再发 `WM_CLOSE`）。
+- 退出启动器时如检测到匹配的临时 WinDivert 服务项，会询问是否一并执行 `sc.exe stop WinDivert` 停止驱动。
+- ProxyBridge 在管理员权限下可能添加指向自身的防火墙入站允许规则；启动器不会自动修改或删除防火墙规则。

@@ -62,6 +62,8 @@ class WindowTest {
    health.Observe(self,slow);health.Observe(self,slow);
    health.Observe(self,new WindowHealth.Sample(WindowHealth.State.Unknown,0,0));
    Check(!health.Stalled,"a denied check is not a freeze");
+   Check(WindowHealth.FindVisibleWindows(0).Count==0,"FindVisibleWindows rejects PID 0 cleanly");
+   Check(WindowHealth.FindVisibleWindows(self+999999).Count==0,"FindVisibleWindows returns empty for absent PID");
    return 0;
   }catch(Exception ex){Console.WriteLine("FAIL "+ex.GetBaseException().Message);return 2;}
   finally{

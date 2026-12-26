@@ -1,4 +1,4 @@
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Skydive 启动器 · 3.5.0" Width="504" Height="750" WindowStartupLocation="CenterScreen" ResizeMode="CanMinimize" FontSize="13" FontFamily="Microsoft YaHei UI" Foreground="#182E42" Background="#F3F6F9" UseLayoutRounding="True" SnapsToDevicePixels="True" TextOptions.TextFormattingMode="Display">
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Skydive 启动器 · 3.6.0" Width="504" Height="750" WindowStartupLocation="CenterScreen" ResizeMode="CanMinimize" FontSize="13" FontFamily="Microsoft YaHei UI" Foreground="#182E42" Background="#F3F6F9" UseLayoutRounding="True" SnapsToDevicePixels="True" TextOptions.TextFormattingMode="Display">
  <Window.Resources>
   <Style TargetType="Button">
    <Setter Property="Cursor" Value="Hand"/><Setter Property="Padding" Value="13,8"/><Setter Property="Foreground" Value="#224554"/><Setter Property="Background" Value="#E4ECF0"/><Setter Property="BorderThickness" Value="0"/>
@@ -20,7 +20,7 @@
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
     <StackPanel Orientation="Horizontal">
      <Path Data="M 0,11 L 29,0 20,27 13,17 23,6 10,15 Z" Fill="#74E2D1" Width="26" Height="25" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,10,0"/>
-     <TextBlock FontSize="22" Foreground="White" FontFamily="Segoe UI" FontWeight="SemiBold" Text="Skydive  /  3.5.0"/>
+     <TextBlock FontSize="22" Foreground="White" FontFamily="Segoe UI" FontWeight="SemiBold" Text="Skydive  /  3.6.0"/>
     </StackPanel>
     <Border Background="#26000000" CornerRadius="12" HorizontalAlignment="Right" VerticalAlignment="Center" Padding="10,4">
      <StackPanel Orientation="Horizontal"><Ellipse x:Name="Dot" Width="7" Height="7" Fill="#AFC8D8" Margin="0,0,6,0"/><TextBlock x:Name="State" Text="正在检查" Foreground="White" FontSize="12"/></StackPanel>
@@ -71,7 +71,7 @@
   </Border>
   <TextBlock x:Name="Note" Margin="3,10,3,8" Foreground="#52677B" TextWrapping="Wrap" FontSize="12" LineHeight="19" MinHeight="39" Text="网站连通性无法验证实时会话。"/>
   <Grid>
-   <Button x:Name="Stop" Content="只结束 Skydive…" Background="Transparent" Foreground="#973F32" HorizontalAlignment="Left" Padding="3,8" FontSize="12"/>
+   <Button x:Name="Stop" Content="关闭 Skydive…" Background="Transparent" Foreground="#973F32" HorizontalAlignment="Left" Padding="3,8" FontSize="12"/>
    <Button x:Name="Folder" Content="退出启动器" HorizontalAlignment="Center" Background="Transparent" Foreground="#28597C" Padding="9,8" FontSize="12"/>
    <Button x:Name="Hide" Content="收起到托盘" HorizontalAlignment="Right" Padding="15,8" FontSize="12"/>
   </Grid>
