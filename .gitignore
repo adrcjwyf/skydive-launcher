@@ -1,0 +1,30 @@
+# Build products and generated previews
+/artifacts/
+bin/
+obj/
+*.exe
+*.pdb
+*.ico
+*.png
+*.zip
+
+# Third-party components and generated routing configuration
+Network/
+*.dll
+*.sys
+*.pbprofile
+*.msi
+
+# Local settings and diagnostics
+*.log
+*.dmp
+*.etl
+*.plist
+*.sqlite*
+*.bak
+*.backup
+*.user
+.env*
+.vs/
+.vscode/
+.idea/
