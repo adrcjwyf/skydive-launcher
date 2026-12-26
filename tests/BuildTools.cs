@@ -36,7 +36,11 @@ class BuildTools {
   }
  }
  static void Assert(bool pass,string detail){if(!pass)throw new Exception(detail);Console.WriteLine("OK "+detail);}
- [STAThread] static void Main(){
+ [STAThread] static int Main(){
+  try{Run();return 0;}
+  catch(Exception error){Console.Error.WriteLine("FAIL "+error.GetBaseException().Message);return 2;}
+ }
+ static void Run(){
   Art();
   var w=Launcher.MakeWindow();
   foreach(string k in "Hide Open Check Stop Gpt Net Access Proxy State Dot When Hint Note Flow Engine Folder Retry Voice Mic Setup".Split(' '))Assert(w.FindName(k)!=null,k);
@@ -84,6 +88,20 @@ class BuildTools {
   Assert(!leftovers.RepeatedExit,"one pending exit cannot block ordinary launch");
   leftovers.RecordSky(102,true,true,1);
   Assert(leftovers.RepeatedExit&&leftovers.Sky.Count==0,"multiple pending exits show status without automatically starting another");
+  leftovers.Gpt.Add(100);
+  Assert(!leftovers.CanPrepare(0),"two pending exits with unknown owners cannot authorize a new driver request");
+  var reused=new Bridge.Snapshot();
+  reused.Gpt.Add(100);
+  reused.RecordSky(103,true,true,1,100);
+  Assert(!reused.CanPrepare(0),"pending exit created by this ChatGPT pauses new routing even with a single old process");
+  reused.RecordSky(104,true,true,1,90);
+  Assert(!reused.CanPrepare(0),"one current and one previous exit block activation on the old host");
+  reused.Gpt.Clear();reused.Gpt.Add(110);
+  Assert(reused.CanPrepare(0),"two pending exits from previous hosts cannot block a fresh ChatGPT");
+  reused.Gpt.Clear();reused.Gpt.Add(100);
+  reused.RecordSky(105,true,true,259,100);
+  Assert(reused.CanPrepare(105)&&!reused.CanPrepare(0),"a live session takes priority over stale siblings");
+  CheckRecovery();
   trial.RecordSky(222,true,true,259);
   Assert(!trial.Single(102)&&!trial.CanPrepare(102)&&LaunchOrder.Decide(trial.Known,1,trial.Sky.Count,true)==StartStep.Multiple,"two live sessions protected");
   var uncertain=new Bridge.Snapshot();uncertain.Gpt.Add(1);uncertain.RecordSky(1,true,false,0);
@@ -120,7 +138,8 @@ class BuildTools {
   var el=(FrameworkElement)w.Content;
   var names=new Dictionary<string,object>();foreach(string key in "Hide Open Check Stop Gpt Net Access Proxy State Dot When Hint Note Flow Engine Folder Retry Voice Mic Setup".Split(' '))names[key]=w.FindName(key);
   w.Content=null;
-  foreach(bool fail in new bool[]{false,true}){
+  foreach(string view in new[]{"Panel","PanelFail","Recovery","Waiting"}){
+   bool fail=view=="PanelFail";
    Action<string,string> set=(key,value)=>((TextBlock)names[key]).Text=value;
    set("Hint",fail?"Skydive 正在运行。可直接返回当前窗口，或为新连接启用分流。现有连接会保留。":"已启用新连接分流，现有会话已保留。未连接时可在 Skydive 内重试。");
    set("Mic",fail?"未检测到可用麦克风":"1 个可用  ·  通话输入就绪");set("Voice",fail?"未观察到备用连接":"已收到语音服务器数据");set("Flow",fail?"等待外部连接":"已收到主站 TLS 响应");set("Engine","仅 Skydive  ·  便携模式");set("Gpt","已运行  ·  PID 10000");set("Proxy","本机代理  ·  18080");set("Net",fail?"连接超时":"可访问  ·  HTTP 200  ·  1357 ms");
@@ -129,11 +148,71 @@ class BuildTools {
    set("When","16:30:00 检查");set("Note","网站检测只验证 Clash。主程序一栏只统计 Skydive 自己的 TCP 连接，不含子进程和语音媒体。");
    ((Button)names["Open"]).Content=fail?"返回 Skydive":"启动 Skydive";
    ((Button)names["Retry"]).Content=fail?"启用分流":"分流说明";
+   if(view=="Recovery"||view=="Waiting"){
+    bool waiting=view=="Waiting";
+    set("State",waiting?"等待退出":"旧会话未退出");
+    set("Hint",waiting?LaunchRecovery.Countdown(180):LaunchRecovery.Prompt);
+    set("Note",LaunchRecovery.Reminder);
+    set("Flow","已关窗口  ·  2 个进程退出中");
+    set("Engine","未启用");set("Voice","暂无会话");set("Setup",SetupState.Describe(SetupState.Kind.Empty));
+    ((Button)names["Open"]).Content=waiting?"取消等待":LaunchRecovery.ActionText;
+    ((Button)names["Stop"]).Content="结束当前会话…";((Button)names["Stop"]).IsEnabled=false;
+    ((Button)names["Retry"]).IsEnabled=!waiting;
+   }
    var root=new Border{Background=w.Background,Resources=w.Resources,Child=el};root.SetValue(Control.FontFamilyProperty,w.FontFamily);root.SetValue(Control.FontSizeProperty,w.FontSize);root.SetValue(Control.ForegroundProperty,w.Foreground);
    root.Measure(new Size(488,656));root.Arrange(new Rect(0,0,488,656));root.UpdateLayout();
-   Assert(((ScrollViewer)el).ScrollableHeight<1,"fits window");
-   File.WriteAllBytes(fail?"PanelFail.png":"Panel.png",Render(root,488,656));root.Child=null;
+   Assert(((ScrollViewer)el).ScrollableHeight<1,view+" fits window");
+   var button=(Button)names["Open"];
+   var label=new TextBlock{Text=(string)button.Content,FontFamily=button.FontFamily,FontSize=button.FontSize,FontWeight=button.FontWeight};
+   label.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+   Assert(label.DesiredSize.Width<=button.ActualWidth-button.Padding.Left-button.Padding.Right,view+" primary action fits");
+   File.WriteAllBytes(view+".png",Render(root,488,656));root.Child=null;
   }
+ }
+ static void CheckRecovery(){
+  var old=new Bridge.Snapshot();old.Gpt.Add(120);old.RecordSky(132,true,true,1,120);
+  var absent=new Bridge.Snapshot();absent.RecordSky(132,true,true,1,120);
+  var fresh=new Bridge.Snapshot();fresh.Gpt.Add(121);fresh.RecordSky(132,true,true,1,120);
+  var live=new Bridge.Snapshot();live.Gpt.Add(121);live.RecordSky(133,true,true,259,121);
+  var unknown=new Bridge.Snapshot{Known=false};
+  Assert(LaunchRecovery.ReleaseAttempt(true,true,false,false,old),"activation with no new child releases the newly created route on timeout");
+  Assert(!LaunchRecovery.ReleaseAttempt(false,true,false,false,old),"a timeout never tears down a pre-existing route");
+  Assert(!LaunchRecovery.ReleaseAttempt(true,true,false,false,live),"a late active session keeps its new route");
+  Assert(!LaunchRecovery.ReleaseAttempt(true,true,false,false,unknown),"uncertain session state preserves a running route");
+  Assert(!LaunchRecovery.ReleaseAttempt(true,true,false,true,live),"an active session must not lose its route on a late launch error");
+  Assert(LaunchRecovery.ReleaseAttempt(true,false,false,true,unknown),"a failed route setup releases partial resources");
+  Assert(LaunchRecovery.ReleaseAttempt(true,true,true,true,live),"a failed attachment rolls back the newly created route");
+  var wait=new LaunchRecovery(120);
+  Assert(wait.Poll(absent,false,5000)==RecoveryStep.Waiting,"a transient missing host never triggers a restart");
+  Assert(wait.Poll(old,true,5500)==RecoveryStep.Waiting,"wait for old host to disappear from verified processes");
+  Assert(wait.Poll(absent,true,6000)==RecoveryStep.Waiting,"allow host teardown to settle before activating");
+  Assert(wait.Poll(unknown,true,8300)==RecoveryStep.Waiting,"uncertain inventory is never permission to start");
+  Assert(wait.Poll(absent,true,9000)==RecoveryStep.Waiting,"recheck after an uncertain inventory");
+  Assert(wait.Poll(absent,true,11800)==RecoveryStep.Resume,"manual exit permits a single normal start after a stable interval");
+  Assert(wait.Poll(absent,true,16000)==RecoveryStep.Stopped,"the same request cannot open twice");
+  wait=new LaunchRecovery(120);
+  wait.Poll(fresh,true,1000);
+  Assert(wait.Poll(fresh,true,4000)==RecoveryStep.Resume,"user already reopened ChatGPT so reuse the fresh instance");
+  wait=new LaunchRecovery(120);
+  Assert(wait.Poll(live,false,500)==RecoveryStep.Stopped,"a session that appeared independently cancels the wait");
+  wait=new LaunchRecovery(120);
+  Assert(wait.Poll(old,false,180000)==RecoveryStep.Expired,"waiting for manual exit has a bounded lifetime");
+  Assert(wait.Poll(fresh,true,184000)==RecoveryStep.Stopped,"an expired request cannot run when the user later exits");
+  wait=new LaunchRecovery(120);
+  wait.Cancel();
+  Assert(wait.Poll(fresh,true,6000)==RecoveryStep.Stopped,"cancelled requests never re-open the app");
+  wait=new LaunchRecovery(120);
+  wait.Poll(absent,true,1000);
+  Assert(wait.Poll(fresh,true,4200)==RecoveryStep.Waiting,"a changing host must have its own stable interval");
+  Assert(wait.Poll(fresh,true,6300)==RecoveryStep.Resume,"fresh host can be reused once stable");
+  wait=new LaunchRecovery(120);
+  var two=new Bridge.Snapshot();two.Gpt.Add(121);two.Gpt.Add(122);
+  wait.Poll(two,true,1000);
+  Assert(wait.Poll(two,true,6000)==RecoveryStep.Waiting,"never guess which of two replacement hosts to use");
+  bool rejected=false;
+  try{using(Bridge.WatchHostExit(System.Diagnostics.Process.GetCurrentProcess().Id)){}}
+  catch(IOException){rejected=true;}
+  Assert(rejected,"refuse to monitor an unrelated process as ChatGPT");
  }
  static void AssertTruncation(byte[] input,int count){
   var partial=new byte[count];Array.Copy(input,partial,count);

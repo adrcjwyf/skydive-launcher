@@ -25,7 +25,7 @@ $references = @(
 
 $sources = @(
     'Launcher.cs', 'SystemChecks.cs', 'Support.cs', 'Connections.cs', 'Relay.cs',
-    'Route.cs', 'AudioCheck.cs', 'DriverCleanup.cs', 'SetupState.cs'
+    'Route.cs', 'AudioCheck.cs', 'DriverCleanup.cs', 'SetupState.cs', 'LaunchRecovery.cs'
 ) | ForEach-Object { Join-Path $src $_ }
 
 $flags = @('/nologo', '/codepage:65001', '/utf8output', '/platform:x64')

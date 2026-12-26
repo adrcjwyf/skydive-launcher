@@ -17,7 +17,7 @@ using Forms=System.Windows.Forms;
 [assembly: AssemblyTitle("Skydive 启动器")]
 [assembly: AssemblyProduct("Skydive 启动器")]
 [assembly: AssemblyDescription("个人版 Skydive 托盘启动与连接检查工具")]
-[assembly: AssemblyVersion("3.4.1.0")]
+[assembly: AssemblyVersion("3.4.2.0")]
 namespace SkyLaunch {
  internal sealed class Launcher : IDisposable {
   readonly Application app;readonly Window win;
@@ -28,6 +28,9 @@ namespace SkyLaunch {
   string config,notice="",previous="";bool probing,busy,quitting,confirming,healthy;
   Bridge.Snapshot current=new Bridge.Snapshot();
   readonly Stopwatch debounce=Stopwatch.StartNew();
+  readonly Stopwatch waitTime=new Stopwatch();
+  LaunchRecovery recovery;
+  WaitHandle hostExit;
   bool launched;
   readonly Connections flow=new Connections();
   int clashPort,cycles,lastId,baseline,totalBase,failBase,mediaBase,mediaReplyBase;
@@ -57,7 +60,7 @@ namespace SkyLaunch {
    Btn("Retry").Click+=(s,e)=>{if(CanAttach())LaunchCore(true);else Options();};
    Btn("Folder").Click+=(s,e)=>QuitInteractive();
    Btn("Stop").Click+=(s,e)=>Stop();
-   Btn("Open").Click+=(s,e)=>{if(current.Known&&current.Sky.Count==1)ReturnToCurrent(current.Sky[0]);else LaunchCore(false,current.RepeatedExit);};
+   Btn("Open").Click+=(s,e)=>PrimaryAction();
    Btn("Check").Click+=(s,e)=>Check();
    menu=new Forms.ContextMenuStrip();menu.ShowImageMargin=false;
    menu.Items.Add("打开 Skydive",null,(s,e)=>Launch());
@@ -73,11 +76,14 @@ namespace SkyLaunch {
    timer.Tick+=async(s,e)=>{try{
     if(quitting||stoppingRoute)return;
     if(!busy&&!confirming&&route!=null&&route.running&&!route.Alive){await EndRoute();notice="分流已关闭，当前窗口已保留。可选「启用分流」接管后续新连接。";}
-    if(++cycles>18)timer.Interval=TimeSpan.FromSeconds(win.IsVisible?2:6);
-    Refresh();if(config!=Bridge.ProxyVersion()&&!probing)Check();
+    if(recovery!=null)timer.Interval=TimeSpan.FromMilliseconds(500);
+    else if(++cycles>18)timer.Interval=TimeSpan.FromSeconds(win.IsVisible?2:6);
+    Refresh();
+    if(recovery!=null&&!confirming&&!busy)PollRecovery();
+    if(config!=Bridge.ProxyVersion()&&!probing)Check();
    }catch(Exception ex){Log("monitor "+ex.GetType().Name);}};
    timer.Start();
-   Log("tray ready 3.4.1"+(idle?" (idle)":""));config=Bridge.ProxyVersion();Refresh();if(!idle)Check();
+   Log("tray ready 3.4.2"+(idle?" (idle)":""));config=Bridge.ProxyVersion();Refresh();if(!idle)Check();
   }
   internal void Log(string s) {
    try{
@@ -88,6 +94,44 @@ namespace SkyLaunch {
    }catch{}
   }
   internal void Panel(){if(quitting)return;win.WindowState=WindowState.Normal;win.Show();win.Activate();Refresh();if(!probing&&Txt("When").Text=="等待检测")Check();}
+  static bool OfferWait(Bridge.Snapshot s){return s.CurrentHostExit&&s.Gpt.Count==1;}
+  void PrimaryAction(){
+   if(busy||quitting||confirming||stoppingRoute)return;
+   if(recovery!=null){CancelWait();notice="已取消等待，不会自动打开应用。";Refresh();return;}
+   bool offered=OfferWait(current);
+   Refresh();
+   if(!current.Known||current.Sky.Count>1||offered!=OfferWait(current))return;
+   if(current.Sky.Count==1){ReturnToCurrent(current.Sky[0]);return;}
+   if(!offered){LaunchCore(false);return;}
+   int pid=current.Gpt[0];
+   try{
+    hostExit=Bridge.WatchHostExit(pid);
+    recovery=new LaunchRecovery(pid);waitTime.Restart();notice="";
+    timer.Interval=TimeSpan.FromMilliseconds(500);
+    Log("waiting for user to quit ChatGPT "+pid);
+   }catch(Exception ex){
+    CancelWait();notice=ex is IOException?ex.Message:"无法确认 ChatGPT 进程，未开始等待。";
+   }
+   Refresh();
+  }
+  void CancelWait(){
+   if(recovery!=null){recovery.Cancel();recovery=null;Log("host wait ended");}
+   if(hostExit!=null){hostExit.Dispose();hostExit=null;}
+   waitTime.Reset();
+  }
+  void PollRecovery(){
+   RecoveryStep next;
+   try{next=recovery.Poll(current,hostExit.WaitOne(0),waitTime.ElapsedMilliseconds);}
+   catch{CancelWait();notice="无法确认 ChatGPT 是否已退出，已取消等待。";Panel();return;}
+   if(next==RecoveryStep.Waiting)return;
+   CancelWait();
+   if(next==RecoveryStep.Resume){
+    Log("previous ChatGPT exited, resuming once");
+    LaunchCore(false,true);return;
+   }
+   notice=next==RecoveryStep.Expired?"等待已超时。未关闭任何程序，也不会再自动启动。":"检测到其他 Skydive 会话，已取消等待。";
+   Refresh();
+  }
   bool Linked(){return !stoppingRoute&&route!=null&&route.running&&route.Alive&&route.gate!=null;}
   bool CanAttach(){return !quitting&&!busy&&!confirming&&!stoppingRoute&&current.Known&&current.Gpt.Count>0&&current.Sky.Count==1&&!Linked();}
   // The audio service can stall while a USB or Bluetooth device reconnects.
@@ -160,13 +204,17 @@ namespace SkyLaunch {
    Txt("Engine").Foreground=linked?good:muted;
    Txt("Flow").Text=current.Sky.Count>1?"多个活动实例，暂停判断":!current.Known?"正在核对进程":id>0&&!linked?"PID "+id+"  ·  "+flow.Text:id==0&&current.Exiting.Count>0?"已关窗口  ·  "+current.Exiting.Count+" 个进程退出中":flow.Text;
    Txt("Flow").Foreground=flow.Through?good:flow.Waiting?warn:muted;
-   string label=stoppingRoute?"正在关闭":busy?"正在打开":!current.Known?"状态未知":current.RepeatedExit?"退出未完成":current.Sky.Count>1?"多个实例":sky&&!linked?"已打开":flow.Label;
+   bool waiting=recovery!=null,offer=OfferWait(current);
+   int remaining=Math.Max(0,LaunchRecovery.LimitSeconds-(int)waitTime.Elapsed.TotalSeconds);
+   string label=stoppingRoute?"正在关闭":busy?"正在打开":waiting?"等待退出":!current.Known?"状态未知":current.PauseLaunch?"旧会话未退出":current.Sky.Count>1?"多个实例":sky&&!linked?"已打开":flow.Label;
    Txt("State").Text=label;
    if(label!=lastState){Log("state "+label);lastState=label;}
    ((System.Windows.Shapes.Ellipse)win.FindName("Dot")).Fill=new SolidColorBrush(flow.Through?Color.FromRgb(112,243,198):Color.FromRgb(238,209,151));
-   Txt("Hint").Text=busy?progress:notice!=""?notice:
+   Txt("Hint").Text=busy?progress:waiting?LaunchRecovery.Countdown(remaining):
+    notice!=""?notice:
     !current.Known?"无法核对进程，稍后将自动复查。":
-    current.RepeatedExit?"Windows 尚未释放 "+current.Exiting.Count+" 个旧进程。为避免再次卡住，已暂停自动打开。请先保存工作，方便时重启 Windows。":
+    offer?LaunchRecovery.Prompt:
+    current.PauseLaunch?"旧会话尚未退出，暂时无法安全启动。请稍后重新检测。":
     current.Sky.Count>1?"检测到多个活动会话，未打开新窗口。请在 Skydive 内退出不需要的会话。":
     !gpt?"ChatGPT 还没打开。启动时会先提示你，正常打开 ChatGPT 后再进入 Skydive。":
     mic.Unavailable&&sky?"Windows 暂无默认录音设备。请连接耳机后点 Retry，或选 Continue without voice 继续打字。":
@@ -178,15 +226,17 @@ namespace SkyLaunch {
     flow.Through?"已收到 Skydive 主站的加密握手响应。请用一条文字回复和一次语音分别确认实际体验。":
     flow.Waiting?"Skydive 已进入专用端口，但尚未完成转发。请检查 Clash 线路。":
     "正在等待 Skydive 主站响应。若有设置或用量提示，请先查看提示。";
-   Btn("Open").Content=busy?"正在打开…":sky?"返回 Skydive":current.RepeatedExit?"仍要启动一次":"启动 Skydive";
-   if(current.Exiting.Count>0)Txt("Note").Text="退出中的进程不算活动会话。若桌面曾卡住，请勿连续强制结束或重复打开 Skydive。";
+   Btn("Open").Content=busy?"正在打开…":waiting?"取消等待":sky?"返回 Skydive":offer?LaunchRecovery.ActionText:current.PauseLaunch?"等待旧会话退出":"启动 Skydive";
+   Btn("Open").ToolTip=waiting?"取消本次等待，不会退出或打开任何应用。":offer?"由你退出 ChatGPT。确认退出后，启动器会重新打开 ChatGPT 并尝试启动 Skydive 一次。":null;
+   if(waiting||offer)Txt("Note").Text=LaunchRecovery.Reminder;
+   else if(current.Exiting.Count>0)Txt("Note").Text=current.PauseLaunch?"暂时无法确认旧进程的归属，已暂停分流。":"旧进程正在退出，不计入活动会话。请勿连续强制结束或重复打开。";
    else if(!probing)Txt("Note").Text=healthy?"语音备用连接指 TCP 443。未观察到备用连接时，请以实际回复为准。":"网站检测只验证本机代理。它不能保证 Skydive 会话或语音正常。";
    bool available=!busy&&!confirming&&!stoppingRoute&&!quitting;
-   Btn("Open").IsEnabled=available&&current.Known&&current.Sky.Count<=1;
-   Btn("Retry").IsEnabled=available;
+   Btn("Open").IsEnabled=available&&(waiting||current.Known&&current.Sky.Count<=1&&(!current.PauseLaunch||offer));
+   Btn("Retry").IsEnabled=available&&!waiting;
    Btn("Retry").Content=CanAttach()?"启用分流":"分流说明";
    Btn("Retry").ToolTip=CanAttach()?"保留当前窗口，只对后续新连接使用分流。需要管理员确认。":"查看分流范围和使用说明。";
-   Btn("Stop").IsEnabled=current.Single(id)&&available;
+   Btn("Stop").IsEnabled=current.Single(id)&&available&&!waiting;
    Btn("Stop").Content=current.Exiting.Count>0?"结束当前会话…":"结束卡住的 Skydive";
    Btn("Folder").IsEnabled=available;
    tray.Text="Skydive 启动器 · "+label+(probing?" · 检查中":healthy?" · 网站可访问":" · 网站待检查");
@@ -214,12 +264,11 @@ namespace SkyLaunch {
    Btn("Check").IsEnabled=true;Log("HTTPS "+r.Route+"  "+r.Message);Refresh();
   }
   internal void Launch(){LaunchCore(false);}
-  async void LaunchCore(bool attach,bool proceedAfterExits=false){
-   if(quitting||busy||confirming||stoppingRoute||(!attach&&launched&&debounce.ElapsedMilliseconds<1900))return;
-   if(!attach&&!proceedAfterExits){
-    var before=Bridge.Inspect();
-    if(before.RepeatedExit){notice="";Panel();return;}
-   }
+  async void LaunchCore(bool attach,bool afterUserExit=false){
+   if(quitting||busy||confirming||stoppingRoute)return;
+   if(recovery!=null){Panel();return;}
+   if(!attach&&!afterUserExit&&launched&&debounce.ElapsedMilliseconds<1900)return;
+   if(!attach&&Bridge.Inspect().PauseLaunch){notice="";Panel();return;}
    int existing=0;
    if(attach){
     if(!CanAttach())return;
@@ -236,23 +285,26 @@ namespace SkyLaunch {
    try{
     var step=LaunchOrder.Decide(current.Known,current.Gpt.Count,current.Sky.Count,route!=null&&route.running&&route.Alive);
     if(step==StartStep.Unknown)throw new IOException("无法安全核实应用状态，请稍后再试。");
-    if(current.RepeatedExit&&!proceedAfterExits){Panel();return;}
+    if(current.PauseLaunch){Panel();return;}
     if(attach&&(!current.CanPrepare(existing)||step!=StartStep.Previous))throw new IOException("当前会话已发生变化，未启用分流。");
     if(step==StartStep.Multiple)throw new IOException("有多个活动中的 Skydive。为保护现有会话，未重复启动。");
     if(step==StartStep.ReturnToExisting||step==StartStep.Stale){ReturnToCurrent(current.Sky[0]);return;}
     if(step==StartStep.OpenChatGPT){
-     if(MessageBox.Show("ChatGPT 还没有打开。现在正常打开 ChatGPT，等它就绪后再启动 Skydive 吗？","Skydive 启动器",MessageBoxButton.OKCancel,MessageBoxImage.Information)!=MessageBoxResult.OK){Panel();return;}
+     if(!afterUserExit&&MessageBox.Show("ChatGPT 还没有打开。现在正常打开 ChatGPT，等它就绪后再启动 Skydive 吗？","Skydive 启动器",MessageBoxButton.OKCancel,MessageBoxImage.Information)!=MessageBoxResult.OK){Panel();return;}
      progress="正在正常启动 ChatGPT，等它就绪后再打开 Skydive…";Refresh();
+     if(current.Sky.Count>0||!current.Known||current.PauseLaunch){Panel();return;}
      if(current.Gpt.Count==0)await ActivateOnce(true);
-     int stable=0;
+     int stable=0,host=0;
      for(int i=0;i<75&&!quitting;i++){
       await Task.Delay(400);if(quitting)return;Refresh();
-      stable=current.Gpt.Count>0?stable+1:0;
+      int candidate=current.Known&&current.Gpt.Count==1?current.Gpt[0]:0;
+      stable=candidate==0?0:candidate==host?stable+1:1;
+      host=candidate;
       if(stable>=6)break;
      }
-     if(current.Gpt.Count==0)throw new IOException("未检测到 ChatGPT。请检查应用安装和登录状态。");
+     if(stable<6)throw new IOException("ChatGPT 尚未就绪。请确认它已打开并登录，再试一次。");
     }
-    if(!attach&&(current.Sky.Count>0||current.RepeatedExit&&!proceedAfterExits)){Panel();return;}
+    if(!attach&&(current.Sky.Count>0||current.PauseLaunch)){Panel();return;}
     if(!current.CanPrepare(existing))throw new IOException("会话状态已变化，请稍后查看。");
     if(route==null||!route.running||!route.Alive){
      if(route!=null&&!(await EndRoute()))throw new IOException("上次的分流组件尚未退出，请稍后再试。");
@@ -273,7 +325,9 @@ namespace SkyLaunch {
      Log("route attached to existing session "+existing);Panel();return;
     }
     if(current.Sky.Count!=0){Panel();return;}
+    if(!current.CanPrepare(0))throw new IOException("旧会话尚未退出，已暂停打开 Skydive。");
     await ActivateOnce(false);
+    progress="已向 ChatGPT 请求打开 Skydive，正在确认是否启动…";Refresh();
     int found=0;
     for(int i=0;i<55&&!quitting;i++){
      await Task.Delay(350);if(quitting)return;Refresh();
@@ -283,12 +337,17 @@ namespace SkyLaunch {
      if(flow.Through){win.Hide();return;}
      if(found>22){Panel();return;}
     }
-    notice="还未检测到 Skydive。请检查 ChatGPT 登录、侧栏入口和用量提示。";
+    Refresh();
+    if(current.Sky.Count>0){Panel();return;}
+    notice=current.Known?"已向 ChatGPT 发送打开请求，但没有检测到新的 Skydive。请核对官方入口和登录状态。":"暂时无法确认 Skydive 是否已启动，未重复请求。";
+    Log("activation unconfirmed after waiting, active="+current.Sky.Count+" exiting="+current.Exiting.Count);
+    cleanup=route!=null&&LaunchRecovery.ReleaseAttempt(created,route.running,attach,false,current);
    }catch(Exception e){
     var native=e as System.ComponentModel.Win32Exception;
     notice=native!=null&&native.NativeErrorCode==1223?"已取消分流授权。现有窗口已保留。":e is IOException?e.Message:e is System.Net.Sockets.SocketException?"分流端口已被占用，已暂停。":"启动未完成。请检查应用权限和分流组件。";
     Log("startup "+e.GetType().Name+" "+e.HResult.ToString("X8")+" "+notice);
-    cleanup=created&&route!=null&&(!route.running||current.Sky.Count==0||attach);
+    current=Bridge.Inspect();
+    cleanup=route!=null&&LaunchRecovery.ReleaseAttempt(created,route.running,attach,true,current);
    }
    if(cleanup&&!(await EndRoute()))notice="分流程序未退出，请稍后查看。";
    }finally{busy=false;if(!quitting)Refresh();}
@@ -322,6 +381,7 @@ namespace SkyLaunch {
   void QuitInteractive(){Shutdown(true);}
   async void Shutdown(bool interactive){
    if(confirming||quitting||busy||stoppingRoute)return;
+   CancelWait();
    bool askDriver=interactive&&DriverCleanup.Query()==DriverCleanup.Kind.Own;
    bool stopDriver=false;
    bool activeSky=route!=null&&route.Alive&&Bridge.Inspect().Sky.Count!=0;
@@ -348,7 +408,7 @@ namespace SkyLaunch {
    }
    Log("tray exit");app.Shutdown();
   }
-  public void Dispose(){timer.Stop();if(route!=null&&!stoppingRoute)route.Stop();tray.Visible=false;tray.Dispose();menu.Dispose();mark.Dispose();}
+  public void Dispose(){timer.Stop();CancelWait();if(route!=null&&!stoppingRoute)route.Stop();tray.Visible=false;tray.Dispose();menu.Dispose();mark.Dispose();}
   static int Verify(){
    var output=new StreamWriter(Console.OpenStandardOutput(),new System.Text.UTF8Encoding(false)){AutoFlush=true};
    try{
@@ -376,7 +436,9 @@ namespace SkyLaunch {
    var s=Bridge.Inspect();
    output.WriteLine("ChatGPT="+Bridge.Ids(s.Gpt)+" Skydive="+Bridge.Ids(s.Sky)+" exiting="+Bridge.Ids(s.Exiting)+" known="+s.Known);
    output.WriteLine("Setup="+SetupState.Describe(SetupState.Read()));
-   output.WriteLine(s.RepeatedExit?"Multiple pending exits: show status only, no automatic activation or route.":"No route / already routed: "+LaunchOrder.Decide(s.Known,s.Gpt.Count,s.Sky.Count,false)+" / "+LaunchOrder.Decide(s.Known,s.Gpt.Count,s.Sky.Count,true));
+   output.WriteLine(OfferWait(s)?"Pending Skydive exit belongs to current ChatGPT. Offer manual host exit, no activation or routing.":
+    s.PauseLaunch?"Pending exit ownership is unclear. Show status only.":
+    "No route / already routed: "+LaunchOrder.Decide(s.Known,s.Gpt.Count,s.Sky.Count,false)+" / "+LaunchOrder.Decide(s.Known,s.Gpt.Count,s.Sky.Count,true));
    return s.Known?0:2;
   }
   [STAThread] static int Main(string[] args){

@@ -41,6 +41,7 @@ namespace SkyLaunch {
   [DllImport("kernel32.dll",SetLastError=true)] static extern bool TerminateProcess(IntPtr h,uint exitCode);
   [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr h,out uint status);
   [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h,uint time);
+  [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr h,out long created,out long exited,out long kernel,out long user);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
   [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr window,int command);
@@ -59,16 +60,20 @@ namespace SkyLaunch {
   internal static readonly int Session=Process.GetCurrentProcess().SessionId;
   internal class Snapshot {
    internal readonly List<int> Gpt=new List<int>(),Sky=new List<int>(),Exiting=new List<int>();
+   readonly List<int> exitingParents=new List<int>();
    internal bool Known=true;
    // A terminating process can still be enumerated while Windows drains I/O.
    // Do not classify by CPU time, age, thread count, parent loss, or window visibility.
-   internal void RecordSky(int pid,bool official,bool haveStatus,uint status) {
+   internal void RecordSky(int pid,bool official,bool haveStatus,uint status,int parent=0) {
     if(!official||!haveStatus){Known=false;return;}
-    if(status==259)Sky.Add(pid);else Exiting.Add(pid);
+    if(status==259)Sky.Add(pid);else {Exiting.Add(pid);exitingParents.Add(parent);}
    }
    internal bool Single(int pid){return Known&&pid>0&&Sky.Count==1&&Sky[0]==pid;}
    internal bool RepeatedExit{get{return Known&&Sky.Count==0&&Exiting.Count>1;}}
-   internal bool CanPrepare(int existing){return Known&&Gpt.Count>0&&(existing==0?Sky.Count==0:Single(existing));}
+   internal bool CurrentHostExit{get{return Known&&Sky.Count==0&&Gpt.Any(exitingParents.Contains);}}
+   internal bool UnresolvedExits{get{return RepeatedExit&&exitingParents.Contains(0);}}
+   internal bool PauseLaunch{get{return CurrentHostExit||UnresolvedExits;}}
+   internal bool CanPrepare(int existing){return Known&&Gpt.Count>0&&(existing==0?Sky.Count==0&&!PauseLaunch:Single(existing));}
   }
   static bool Official(IntPtr h,string leaf) {
    if(h==IntPtr.Zero)return false;
@@ -80,6 +85,39 @@ namespace SkyLaunch {
   static bool IsParent(int id) {
    IntPtr h=OpenProcess(0x1000,false,id);
    try{uint code;return Official(h,@"\app\ChatGPT.exe")&&GetExitCodeProcess(h,out code)&&code==259;} finally {if(h!=IntPtr.Zero)CloseHandle(h);}
+  }
+  sealed class ExitSignal:WaitHandle {
+   internal ExitSignal(IntPtr handle){
+    SafeWaitHandle=new Microsoft.Win32.SafeHandles.SafeWaitHandle(handle,true);
+   }
+  }
+  // Only SYNCHRONIZE and PROCESS_QUERY_LIMITED_INFORMATION. Never request
+  // permission to close or terminate ChatGPT, even on the recovery path.
+  internal static WaitHandle WatchHostExit(int pid){
+   IntPtr h=OpenProcess(0x101000,false,pid);
+   if(h==IntPtr.Zero)throw new IOException("无法读取 ChatGPT 的退出状态，未开始等待。");
+   try{
+    if(!Official(h,@"\app\ChatGPT.exe"))throw new IOException("无法核实 ChatGPT 程序身份。");
+    var s=Inspect();
+    if(WaitForSingleObject(h,0)!=258||s.Gpt.Count!=1||s.Gpt[0]!=pid||!s.CurrentHostExit)
+     throw new IOException("ChatGPT 状态有变化，请重新查看面板。");
+    var signal=new ExitSignal(h);h=IntPtr.Zero;
+    return signal;
+   }finally{if(h!=IntPtr.Zero)CloseHandle(h);}
+  }
+  // Matching PIDs alone do not prove ownership if Windows has recycled a PID.
+  // 0 means unknown, -1 means a positively identified older generation.
+  static int ExitOwner(Snapshot snapshot,IntPtr child,int parent){
+   if(parent<=0)return 0;
+   if(!snapshot.Gpt.Contains(parent))return parent;
+   IntPtr host=OpenProcess(0x1000,false,parent);
+   if(host==IntPtr.Zero)return 0;
+   try{
+    long startHost,startChild,unused1,unused2,unused3;
+    if(!GetProcessTimes(host,out startHost,out unused1,out unused2,out unused3)||
+       !GetProcessTimes(child,out startChild,out unused1,out unused2,out unused3))return 0;
+    return startHost<=startChild?parent:-1;
+   }finally{CloseHandle(host);}
   }
   const string SkyPath=@"\app\resources\skydive\Skydive.exe";
   internal static Snapshot Inspect() {
@@ -104,7 +142,8 @@ namespace SkyLaunch {
      uint code=0;
      bool official=Official(probe,SkyPath);
      bool read=official&&GetExitCodeProcess(probe,out code);
-     s.RecordSky((int)p.pid,official,read,code);
+     int parent=read&&code!=259?ExitOwner(s,probe,(int)p.parent):0;
+     s.RecordSky((int)p.pid,official,read,code,parent);
     }
     finally{if(probe!=IntPtr.Zero)CloseHandle(probe);}
    }
