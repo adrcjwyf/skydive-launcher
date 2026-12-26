@@ -60,22 +60,64 @@ namespace SkyLaunch {
   internal static readonly int Session=Process.GetCurrentProcess().SessionId;
   internal class Snapshot {
    internal readonly List<int> Gpt=new List<int>(),Sky=new List<int>(),Exiting=new List<int>();
-   readonly List<int> exitingParents=new List<int>();
+   internal readonly HashSet<string> DesktopTools=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+   readonly HashSet<string> unverified=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+   internal void NoteDesktopTool(string group,bool verified,uint sessionId){
+    if(!verified){if(!DesktopTools.Contains(group))unverified.Add(group);return;}
+    if(sessionId!=Session)return;
+    DesktopTools.Add(group);unverified.Remove(group);
+   }
+   internal static string DesktopTool(string process){
+    switch(process.ToLowerInvariant()){
+     case "nvidia overlay.exe":case "nvidia share.exe":return "NVIDIA 浮层";
+     case "gameviewerserver.exe":return "GameViewer";
+     case "rustdesk.exe":return "RustDesk";
+     case "obs64.exe":case "obs32.exe":return "OBS";
+     case "todesk.exe":return "ToDesk";
+     case "sunshine.exe":return "Sunshine";
+     case "gamebar.exe":case "gamebarftserver.exe":return "Xbox Game Bar";
+     case "anydesk.exe":return "AnyDesk";
+     default:return null;
+    }
+   }
+   internal string CompanionText{get{
+    if(!Known)return "暂时无法确认";
+    return (Gpt.Count==0?"GPT 未打开":DesktopComponentSeen?"控制助手已启动":"未见控制助手")+
+      (DesktopTools.Count==0?"":"  ·  同屏工具 "+DesktopTools.Count+" 类")+
+      (unverified.Count==0?"":"  ·  "+unverified.Count+" 类未核实");
+   }}
+   internal string CompanionHint{get{
+    return "按进程名识别，不会连接或操作这些程序。"+
+     (DesktopTools.Count==0?"":"\n"+String.Join("、",DesktopTools.OrderBy(x=>x))+" 正在运行。")+
+     (unverified.Count==0?"":"\n"+String.Join("、",unverified.OrderBy(x=>x))+" 的登录会话未核实。")+
+     "\n看到进程不能证明屏幕捕获被占用。";
+   }}
    internal long GptAgeMs=-1;
+   internal long HostCreated;
+   readonly Dictionary<int,long> births=new Dictionary<int,long>();
+   internal long Birth(int pid){long time;return births.TryGetValue(pid,out time)?time:0;}
    internal bool DesktopComponentSeen;
    internal bool Known=true;
    // A terminating process can still be enumerated while Windows drains I/O.
    // Do not classify by CPU time, age, thread count, parent loss, or window visibility.
-   internal void RecordSky(int pid,bool official,bool haveStatus,uint status,int parent=0) {
+   internal void RecordSky(int pid,bool official,bool haveStatus,uint status,long created=0) {
     if(!official||!haveStatus){Known=false;return;}
-    if(status==259)Sky.Add(pid);else {Exiting.Add(pid);exitingParents.Add(parent);}
+    births[pid]=created;
+    if(status==259)Sky.Add(pid);else Exiting.Add(pid);
    }
    internal bool Single(int pid){return Known&&pid>0&&Sky.Count==1&&Sky[0]==pid;}
    internal bool RepeatedExit{get{return Known&&Sky.Count==0&&Exiting.Count>1;}}
-   internal bool CurrentHostExit{get{return Known&&Sky.Count==0&&Gpt.Any(exitingParents.Contains);}}
-   internal bool UnresolvedExits{get{return RepeatedExit&&exitingParents.Contains(0);}}
-   internal bool PauseLaunch{get{return CurrentHostExit||UnresolvedExits;}}
-   internal bool CanPrepare(int existing){return Known&&Gpt.Count>0&&(existing==0?Sky.Count==0&&!PauseLaunch:Single(existing));}
+   // A different ChatGPT parent says nothing about retained GPU/audio handles.
+   // An existing active session remains accessible. No new launch while exiting.
+   internal bool PauseLaunch{get{return Known&&Sky.Count==0&&Exiting.Count>0;}}
+   internal StartStep Decide(bool routed){
+    return PauseLaunch?StartStep.PendingExit:LaunchOrder.Decide(Known,Gpt.Count,Sky.Count,routed);
+   }
+   internal bool CanPrepare(int existing,CheckedStart check=null){
+    if(!Known||Gpt.Count!=1)return false;
+    if(check!=null)return existing==0&&check.Matches(this);
+    return existing==0?Sky.Count==0&&!PauseLaunch:Single(existing);
+   }
   }
   static bool Official(IntPtr h,string leaf) {
    if(h==IntPtr.Zero)return false;
@@ -84,50 +126,19 @@ namespace SkyLaunch {
    int n=4096;var path=new StringBuilder(n);
    return QueryFullProcessImageName(h,0,path,ref n)&&path.ToString().EndsWith(leaf,StringComparison.OrdinalIgnoreCase);
   }
-  static bool IsParent(int id,out long ageMs) {
-   ageMs=-1;
+  static long Creation(IntPtr h){
+   long created,exit,kernel,user;
+   return GetProcessTimes(h,out created,out exit,out kernel,out user)?created:0;
+  }
+  static bool IsParent(int id,out long created) {
+   created=0;
    IntPtr h=OpenProcess(0x1000,false,id);
    try{
     uint code;
     if(!Official(h,@"\app\ChatGPT.exe")||!GetExitCodeProcess(h,out code)||code!=259)return false;
-    long created,exit,kernel,user;
-    if(GetProcessTimes(h,out created,out exit,out kernel,out user))
-     ageMs=Math.Max(0,(DateTime.UtcNow.ToFileTimeUtc()-created)/TimeSpan.TicksPerMillisecond);
+    created=Creation(h);
     return true;
    }finally {if(h!=IntPtr.Zero)CloseHandle(h);}
-  }
-  sealed class ExitSignal:WaitHandle {
-   internal ExitSignal(IntPtr handle){
-    SafeWaitHandle=new Microsoft.Win32.SafeHandles.SafeWaitHandle(handle,true);
-   }
-  }
-  // Only SYNCHRONIZE and PROCESS_QUERY_LIMITED_INFORMATION. Never request
-  // permission to close or terminate ChatGPT, even on the recovery path.
-  internal static WaitHandle WatchHostExit(int pid){
-   IntPtr h=OpenProcess(0x101000,false,pid);
-   if(h==IntPtr.Zero)throw new IOException("无法读取 ChatGPT 的退出状态，未开始等待。");
-   try{
-    if(!Official(h,@"\app\ChatGPT.exe"))throw new IOException("无法核实 ChatGPT 程序身份。");
-    var s=Inspect();
-    if(WaitForSingleObject(h,0)!=258||s.Gpt.Count!=1||s.Gpt[0]!=pid||!s.CurrentHostExit)
-     throw new IOException("ChatGPT 状态有变化，请重新查看面板。");
-    var signal=new ExitSignal(h);h=IntPtr.Zero;
-    return signal;
-   }finally{if(h!=IntPtr.Zero)CloseHandle(h);}
-  }
-  // Matching PIDs alone do not prove ownership if Windows has recycled a PID.
-  // 0 means unknown, -1 means a positively identified older generation.
-  static int ExitOwner(Snapshot snapshot,IntPtr child,int parent){
-   if(parent<=0)return 0;
-   if(!snapshot.Gpt.Contains(parent))return parent;
-   IntPtr host=OpenProcess(0x1000,false,parent);
-   if(host==IntPtr.Zero)return 0;
-   try{
-    long startHost,startChild,unused1,unused2,unused3;
-    if(!GetProcessTimes(host,out startHost,out unused1,out unused2,out unused3)||
-       !GetProcessTimes(child,out startChild,out unused1,out unused2,out unused3))return 0;
-    return startHost<=startChild?parent:-1;
-   }finally{CloseHandle(host);}
   }
   const string SkyPath=@"\app\resources\skydive\Skydive.exe";
   internal static Snapshot Inspect() {
@@ -140,29 +151,36 @@ namespace SkyLaunch {
     do{
      bool sky=String.Equals(e.exe,"Skydive.exe",StringComparison.OrdinalIgnoreCase);
      bool companion=String.Equals(e.exe,"codex-computer-use-swift.exe",StringComparison.OrdinalIgnoreCase);
-     if(!sky&&!companion&&!String.Equals(e.exe,"ChatGPT.exe",StringComparison.OrdinalIgnoreCase))continue;
+     if(!sky&&!companion&&!String.Equals(e.exe,"ChatGPT.exe",StringComparison.OrdinalIgnoreCase)){
+      string group=Snapshot.DesktopTool(e.exe);
+      if(group!=null){uint toolSession;bool ok=ProcessIdToSessionId(e.pid,out toolSession);s.NoteDesktopTool(group,ok,toolSession);}
+      continue;
+     }
      uint session;if(!ProcessIdToSessionId(e.pid,out session)||session!=Session)continue;
      if(sky)candidates.Add(e);else if(companion)companions.Add(e);else mains.Add(e);
     }while(Process32Next(h,ref e));
    }finally{CloseHandle(h);}
    foreach(var p in mains){
-    long age;
-    if(!mains.Any(x=>x.pid==p.parent)&&IsParent((int)p.pid,out age)){
-     s.Gpt.Add((int)p.pid);s.GptAgeMs=age;
+    long created;
+    if(!mains.Any(x=>x.pid==p.parent)&&IsParent((int)p.pid,out created)){
+     s.Gpt.Add((int)p.pid);s.HostCreated=created;
+     if(created>0)s.GptAgeMs=Math.Max(0,(DateTime.UtcNow.ToFileTimeUtc()-created)/TimeSpan.TicksPerMillisecond);
     }
    }
    // A startup timing hint from the same process snapshot, never a dependency.
    // Do not open, start, stop or interact with any desktop helper.
    s.DesktopComponentSeen=s.Gpt.Count==1&&companions.Any(x=>x.parent==(uint)s.Gpt[0]);
    foreach(var p in candidates) {
-    IntPtr probe=OpenProcess(0x1000,false,(int)p.pid);
+    IntPtr probe=OpenProcess(0x101000,false,(int)p.pid);
+    bool canWait=probe!=IntPtr.Zero;
+    if(!canWait)probe=OpenProcess(0x1000,false,(int)p.pid);
     try{
      if(probe==IntPtr.Zero&&Marshal.GetLastWin32Error()==87)continue;
      uint code=0;
      bool official=Official(probe,SkyPath);
      bool read=official&&GetExitCodeProcess(probe,out code);
-     int parent=read&&code!=259?ExitOwner(s,probe,(int)p.parent):0;
-     s.RecordSky((int)p.pid,official,read,code,parent);
+     if(canWait&&read&&WaitForSingleObject(probe,0)==0)continue;
+     s.RecordSky((int)p.pid,official,read,code,read?Creation(probe):0);
     }
     finally{if(probe!=IntPtr.Zero)CloseHandle(probe);}
    }

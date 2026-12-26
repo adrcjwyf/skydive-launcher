@@ -106,6 +106,36 @@ class VoiceTest{
   try{return c.GetStream().ReadByte()==-1;}
   catch(IOException e){return !(e.InnerException is SocketException)||((SocketException)e.InnerException).SocketErrorCode!=SocketError.TimedOut;}
  }
+ static void CheckAbandonedVoice(){
+  int self=Process.GetCurrentProcess().Id;
+  var server=new TcpListener(IPAddress.Loopback,0);server.Start();
+  try{
+   var one=EchoOne(server);var two=EchoOne(server);
+   using(var r=new Relay(0,((IPEndPoint)server.LocalEndpoint).Port,id=>id==self?self:0,t=>{}))
+   using(var a=StartLocalClient(r)){
+    Check(Echo(a,20),"first voice channel responds before process exit");
+    var selected=r.ReadVoice(self);
+    var previous=new Bridge.Snapshot();previous.RecordSky(self,true,true,259,101);
+    var closed=new Bridge.Snapshot();closed.RecordSky(self,true,true,1,101);
+    var changed=new Bridge.Snapshot();changed.RecordSky(self,true,true,1,202);
+    var unknown=new Bridge.Snapshot{Known=false};
+    var old=new ExitWatch(previous,self);
+    Check(!old.Matches(previous)&&!old.Matches(unknown)&&!old.Matches(changed),"never clean a live, uncertain or recycled voice owner");
+    Check(r.ReleaseExited(selected,old,previous)==0&&r.ReleaseExited(selected,old,changed)==0&&Echo(a,21),"invalid exit cannot interrupt live voice");
+    using(var b=StartLocalClient(r)){
+     Check(Echo(b,22),"new voice channel can arrive after exit snapshot");
+     Check(r.ReleaseExited(selected,old,closed)==1&&Ended(a),"verified exit closes its obsolete relay channel");
+     Check(r.ReleaseExited(selected,old,closed)==0&&Echo(b,23),"exit cleanup is idempotent and preserves later connections");
+    }
+    var owners=new RecordingOwners{complete=true};
+    owners.Note(self+1,1,true);
+    Check(!old.Warn(closed,owners),"another microphone user cannot trigger a stale warning");
+    owners.Note(self,1,true);
+    Check(old.Warn(closed,owners)&&!old.Warn(changed,owners),"only confirmed leftover input gets a tray warning");
+   }
+   Check(Task.WaitAll(new[]{one,two},4500),"release fake sessions after exit checks");
+  }finally{server.Stop();}
+ }
  static void CheckWhileQuitting(){
   int self=Process.GetCurrentProcess().Id;
   int summaries=0;
@@ -130,6 +160,7 @@ class VoiceTest{
    Try("102.37.57.54");Try("104.211.223.134");
    CheckVoiceReset();
    CheckWhileQuitting();
+   CheckAbandonedVoice();
    if(args.Contains("--live-https"))return Relay.Probe(new StreamWriter(Console.OpenStandardOutput()){AutoFlush=true});
    return 0;
   }catch(Exception e){Console.WriteLine("FAIL "+e.GetBaseException().Message);return 2;}

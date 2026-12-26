@@ -74,10 +74,10 @@ namespace SkyLaunch{
    gate=new Relay(Port,upstream,SessionForSource,log);
    log("verified local components and Skydive-only policy; listener "+Port+" -> "+upstream);
   }
-  internal async Task Start(int existing){
-   if(!Bridge.Inspect().CanPrepare(existing))throw new IOException("当前会话已变化，分流未启动。");
+  internal async Task Start(int existing,CheckedStart check=null){
+   if(!Bridge.Inspect().CanPrepare(existing,check))throw new IOException("当前会话已变化，分流未启动。");
    Prepare();
-   if(!Bridge.Inspect().CanPrepare(existing))throw new IOException("当前会话已变化，未切换。");
+   if(!Bridge.Inspect().CanPrepare(existing,check))throw new IOException("当前会话已变化，未切换。");
    var info=new ProcessStartInfo(Cli,"--profile \""+Profile+"\" --verbose 0"){WorkingDirectory=Root,UseShellExecute=true,Verb="runas",WindowStyle=ProcessWindowStyle.Hidden};
    owner=Process.Start(info);
    if(owner==null)throw new IOException("分流程序没有成功启动。");

@@ -1,6 +1,45 @@
 using System;
+using System.Diagnostics;
+using System.Linq;
 
 namespace SkyLaunch {
+ internal sealed class ExitWatch {
+  internal readonly int pid;
+  readonly long created;
+  internal ExitWatch(Bridge.Snapshot live,int id){
+   pid=id;
+   if(live.Single(id))created=live.Birth(id);
+  }
+  internal bool Matches(Bridge.Snapshot s){
+   return created>0&&s.PauseLaunch&&s.Exiting.Contains(pid)&&s.Birth(pid)==created;
+  }
+  internal bool Warn(Bridge.Snapshot s,RecordingOwners owners){
+   return Matches(s)&&owners!=null&&owners.Contains(pid);
+  }
+ }
+ // One offer in the visible panel. Never used by tray activation or repeated
+ // shortcut opens. The controller consumes it on the first explicit attempt.
+ internal sealed class CheckedStart {
+  readonly int host;
+  readonly long created;
+  readonly string old;
+  readonly Stopwatch age=Stopwatch.StartNew();
+  static string Keys(Bridge.Snapshot s){
+   return String.Join(",",s.Exiting.OrderBy(i=>i).Select(i=>i+"/"+s.Birth(i)));
+  }
+  CheckedStart(Bridge.Snapshot s){host=s.Gpt[0];created=s.HostCreated;old=Keys(s);}
+  internal static CheckedStart Offer(Bridge.Snapshot before,Bridge.Snapshot now,DesktopCheck.Kind result,RecordingOwners audio){
+   if(result!=DesktopCheck.Kind.Ready||!before.PauseLaunch||before.Gpt.Count!=1||
+      before.HostCreated<=0||before.Exiting.Any(i=>before.Birth(i)<=0)||
+      audio==null||!audio.complete||audio.ambiguous||audio.Stale(now)>0)return null;
+   var ticket=new CheckedStart(before);
+   return ticket.Matches(now)?ticket:null;
+  }
+  internal bool Matches(Bridge.Snapshot s){return Matches(s,age.ElapsedMilliseconds);}
+  internal bool Matches(Bridge.Snapshot s,long elapsed){
+   return elapsed>=0&&elapsed<60000&&s.PauseLaunch&&s.Gpt.Count==1&&s.Gpt[0]==host&&s.HostCreated==created&&old==Keys(s);
+  }
+ }
  internal sealed class HostWarmup {
   internal const int GraceMs=22000;
   int host;
@@ -23,41 +62,12 @@ namespace SkyLaunch {
    return Math.Max(ageMs,nowMs-since)>=8000&&nowMs-since>=2400&&nowMs-seen>=1600;
   }
  }
- internal enum RecoveryStep { Waiting, Resume, Stopped, Expired }
-
- internal sealed class LaunchRecovery {
-  internal const int LimitSeconds=180;
-  internal const string ActionText="等我退出 GPT 再启动";
-  internal const string Prompt="上次的 Skydive 还没退出。点下方按钮后，请自行退出 ChatGPT。启动器会等你 3 分钟。";
-  internal const string Reminder="退出 ChatGPT 会中断其中的 Codex 任务，请先保存工作。启动器不会替你退出 GPT 或重启电脑。";
-  internal static string Countdown(int remaining){
-   return "请在系统托盘右键 ChatGPT，选择退出。随后将重开 ChatGPT 并尝试启动 Skydive 一次。剩余 "+remaining+" 秒。";
+ internal static class LaunchRecovery {
+  internal const string ActionText="复查占用";
+  internal static string Prompt(int n){
+   return "Windows 还在处理 "+n+" 个旧 Skydive 进程。先不叠加新会话。ChatGPT 可以继续用，稍后点「复查占用」。";
   }
-  readonly int host;
-  long stableSince=-1;
-  int stableHost=-1;
-  bool stopped;
-  internal LaunchRecovery(int hostId){
-   if(hostId<=0)throw new ArgumentOutOfRangeException("hostId");
-   host=hostId;
-  }
-  internal void Cancel(){stopped=true;}
-  internal RecoveryStep Poll(Bridge.Snapshot current,bool hostExited,long elapsedMs){
-   if(stopped)return RecoveryStep.Stopped;
-   if(elapsedMs>=LimitSeconds*1000){Cancel();return RecoveryStep.Expired;}
-   if(current.Sky.Count!=0){Cancel();return RecoveryStep.Stopped;}
-   // A missed process snapshot is not proof of exit. Require the original
-   // Windows process handle to signal before considering a new activation.
-   if(!hostExited||!current.Known||current.Gpt.Contains(host)||current.Gpt.Count>1||current.PauseLaunch){
-    stableSince=-1;
-    return RecoveryStep.Waiting;
-   }
-   int next=current.Gpt.Count==0?0:current.Gpt[0];
-   if(stableSince<0||stableHost!=next){stableSince=elapsedMs;stableHost=next;}
-   if(elapsedMs-stableSince<2000)return RecoveryStep.Waiting;
-   Cancel();
-   return RecoveryStep.Resume;
-  }
+  internal const string Reminder="旧进程可能继续占用桌面或麦克风。重开 GPT 不一定能释放它们。启动器不会自动结束应用。";
   internal static bool ReleaseAttempt(bool created,bool running,bool attach,bool failed,Bridge.Snapshot current){
    return created&&(!running||(failed&&attach)||(current.Known&&current.Sky.Count==0));
   }

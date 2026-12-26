@@ -25,7 +25,7 @@ namespace SkyLaunch {
    internal int pid;
    internal TcpClient source,upstream;
    internal long lastReply,lastSent;
-   internal volatile bool manuallyClosed;
+   internal volatile string closeReason;
   }
   internal sealed class VoiceStatus {
    internal readonly VoiceLink[] links;
@@ -60,13 +60,20 @@ namespace SkyLaunch {
   // Only disconnect the exact channels present when the user was asked.
   // Any new connections (including a reconnect during confirmation) survive.
   internal int DisconnectVoice(VoiceStatus requested,int currentPid){
+   return CloseVoice(requested,currentPid,"manual");
+  }
+  internal int ReleaseExited(VoiceStatus selected,ExitWatch last,Bridge.Snapshot verified){
+   if(last==null||!last.Matches(verified))return 0;
+   return CloseVoice(selected,last.pid,"exited");
+  }
+  int CloseVoice(VoiceStatus requested,int currentPid,string reason){
    if(requested==null||currentPid<=0||requested.pid!=currentPid)return 0;
    var closing=new List<VoiceLink>();
    lock(gate){
     if(closed)return 0;
     foreach(var channel in requested.links){
      if(channel.pid!=currentPid||!voiceLinks.Remove(channel))continue;
-     channel.manuallyClosed=true;closing.Add(channel);
+     channel.closeReason=reason;closing.Add(channel);
     }
    }
    foreach(var channel in closing){
@@ -257,10 +264,10 @@ namespace SkyLaunch {
      }else {Interlocked.Increment(ref failures);Log("Unexpected upstream response");}
      await Task.WhenAny(Pump(stream,link),Pump(link,stream)).ConfigureAwait(false);
     }
-   }catch(Exception ex){if(!closed&&approved&&!counted&&(channel==null||!channel.manuallyClosed)){Interlocked.Increment(ref failures);Log("relay "+stage+" "+ex.GetType().Name);}}
+   }catch(Exception ex){if(!closed&&approved&&!counted&&(channel==null||channel.closeReason==null)){Interlocked.Increment(ref failures);Log("relay "+stage+" "+ex.GetType().Name);}}
    finally{
     lock(gate){if(channel!=null)voiceLinks.Remove(channel);clients.Remove(c);}
-    if(channel!=null&&!closed)Log("voice TCP closed ("+(channel.manuallyClosed?"manual":"normal or peer")+
+    if(channel!=null&&!closed)Log("voice TCP closed ("+(channel.closeReason??"normal or peer")+
      ") last send/receive seconds="+VoiceStatus.Age(Interlocked.Read(ref channel.lastSent))+"/"+VoiceStatus.Age(Interlocked.Read(ref channel.lastReply)));
     if(counted)Interlocked.Decrement(ref active);
     slots.Release();
