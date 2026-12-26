@@ -159,7 +159,7 @@ class BuildTools {
   var el=(FrameworkElement)w.Content;
   var names=new Dictionary<string,object>();foreach(string key in "Hide Open Check Stop Gpt Net Access Proxy State Dot When Hint Note Flow Engine Folder Retry Voice Mic Setup WindowReply DropVoice SessionUse DesktopStatus DisplayResult TestDisplay".Split(' '))names[key]=w.FindName(key);
   w.Content=null;
-  foreach(string view in new[]{"Panel","PanelFail","Recovery","Waiting","Warming","Stalled","Cleared"}){
+  foreach(string view in new[]{"Panel","PanelFail","Recovery","Waiting","Warming","Stalled","Cleared","Emergency"}){
    bool fail=view=="PanelFail";
    Action<string,string> set=(key,value)=>((TextBlock)names[key]).Text=value;
    set("Hint",fail?"Skydive 正在运行。可直接返回当前窗口，或为新连接启用分流。现有连接会保留。":"已启用新连接分流，现有会话已保留。未连接时可在 Skydive 内重试。");
@@ -201,6 +201,21 @@ class BuildTools {
     set("DisplayResult",DesktopCheck.Text(DesktopCheck.Kind.Ready));
     set("Hint","旧进程还在，但本次捕获接口可用，未发现旧录音占用。可在 60 秒内手动试开一次。");
     ((Button)names["Open"]).Content="尝试启动一次";
+   }
+   if(view=="Emergency"){
+    var stuckSnap=new Bridge.Snapshot();stuckSnap.Gpt.Add(10);
+    for(int si=0;si<5;si++)stuckSnap.RecordSky(900+si,true,true,1,100+si,(uint)(si==0?1:2));
+    set("State","旧进程内核挂起");
+    set("Flow","已关窗口  ·  5 个进程退出中");
+    set("Engine","未启用");set("Voice","暂无会话");set("WindowReply","暂无会话");
+    set("SessionUse","未发现活动录音会话");
+    set("DisplayResult",DesktopCheck.Text(DesktopCheck.Kind.Busy));
+    set("Hint",LaunchRecovery.StuckHint);
+    set("Note",LaunchRecovery.StuckSummary(stuckSnap));
+    ((Button)names["Open"]).Content=LaunchRecovery.ActionText;
+    ((Button)names["Retry"]).Content="应急启动…";((Button)names["Retry"]).IsEnabled=true;
+    ((Button)names["TestDisplay"]).IsEnabled=true;
+    ((Button)names["Stop"]).IsEnabled=false;((Button)names["DropVoice"]).IsEnabled=false;
    }
    if(view=="Warming"){
     set("SessionUse","未发现活动录音会话");
@@ -421,5 +436,22 @@ class BuildTools {
   }finally{
    try{if(Directory.Exists(setupDir))Directory.Delete(setupDir,true);}catch{}
   }
+
+  // v3.6.1: CheckedStart.OfferVoiceOnly and LaunchRecovery.StuckSummary
+  var vHost=new Bridge.Snapshot{HostCreated=1000};vHost.Gpt.Add(50);vHost.RecordSky(51,true,true,1,2001,1);vHost.RecordSky(52,true,true,1,2002,2);
+  var vClean=new RecordingOwners{complete=true};
+  var vStale=new RecordingOwners{complete=true};vStale.Note(51,1,true);
+  var vAmbig=new RecordingOwners{complete=true,ambiguous=true};
+  var vMultiGpt=new Bridge.Snapshot{HostCreated=1000};vMultiGpt.Gpt.Add(50);vMultiGpt.Gpt.Add(51);vMultiGpt.RecordSky(52,true,true,1,2002,2);
+  var vChanged=new Bridge.Snapshot{HostCreated=1000};vChanged.Gpt.Add(50);vChanged.RecordSky(51,true,true,1,2001,1);
+  var vPermit=CheckedStart.OfferVoiceOnly(vHost,vHost,vClean);
+  Assert(vPermit!=null&&vPermit.VoiceOnly&&vHost.CanPrepare(0,vPermit),"OfferVoiceOnly grants voice-only permit when mic is clean");
+  Assert(CheckedStart.OfferVoiceOnly(vHost,vHost,vStale)==null,"OfferVoiceOnly rejects stale microphone owner");
+  Assert(CheckedStart.OfferVoiceOnly(vHost,vHost,null)==null&&CheckedStart.OfferVoiceOnly(vHost,vHost,vAmbig)==null,"OfferVoiceOnly rejects missing or ambiguous audio");
+  Assert(CheckedStart.OfferVoiceOnly(vMultiGpt,vMultiGpt,vClean)==null,"OfferVoiceOnly rejects ambiguous ChatGPT host count");
+  Assert(CheckedStart.OfferVoiceOnly(vHost,vChanged,vClean)==null,"OfferVoiceOnly rejects changed exiting set");
+  Assert(!vPermit.Matches(vHost,60000),"OfferVoiceOnly permit expires after 60s");
+  string stuckText=LaunchRecovery.StuckSummary(vHost);
+  Assert(stuckText.Contains("2 个旧进程")&&stuckText.Contains("3 个等待线程"),"StuckSummary reports count and lingering threads");
  }
 }

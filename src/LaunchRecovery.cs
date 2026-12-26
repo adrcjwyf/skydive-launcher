@@ -28,22 +28,32 @@ namespace SkyLaunch {
   readonly long created;
   readonly string old;
   readonly Stopwatch age = Stopwatch.StartNew();
+  internal readonly bool VoiceOnly;
 
   static string Keys(Bridge.Snapshot s) {
    return String.Join(",", s.Exiting.OrderBy(i => i).Select(i => i + "/" + s.Birth(i)));
   }
 
-  CheckedStart(Bridge.Snapshot s) {
+  CheckedStart(Bridge.Snapshot s, bool voiceOnly) {
    host = s.Gpt[0];
    created = s.HostCreated;
    old = Keys(s);
+   VoiceOnly = voiceOnly;
   }
 
   internal static CheckedStart Offer(Bridge.Snapshot before, Bridge.Snapshot now, DesktopCheck.Kind result, RecordingOwners audio) {
    if (result != DesktopCheck.Kind.Ready || !before.PauseLaunch || before.Gpt.Count != 1 ||
        before.HostCreated <= 0 || before.Exiting.Any(i => before.Birth(i) <= 0) ||
        audio == null || !audio.complete || audio.ambiguous || audio.Stale(now) > 0) return null;
-   var ticket = new CheckedStart(before);
+   var ticket = new CheckedStart(before, false);
+   return ticket.Matches(now) ? ticket : null;
+  }
+
+  internal static CheckedStart OfferVoiceOnly(Bridge.Snapshot before, Bridge.Snapshot now, RecordingOwners audio) {
+   if (!before.PauseLaunch || before.Gpt.Count != 1 ||
+       before.HostCreated <= 0 || before.Exiting.Any(i => before.Birth(i) <= 0) ||
+       audio == null || !audio.complete || audio.ambiguous || audio.Stale(now) > 0) return null;
+   var ticket = new CheckedStart(before, true);
    return ticket.Matches(now) ? ticket : null;
   }
 
@@ -87,6 +97,18 @@ namespace SkyLaunch {
 
   internal static string Prompt(int n) {
    return "Windows 还在处理 " + n + " 个旧 Skydive 进程。先不叠加新会话。ChatGPT 可以继续用，稍后点「复查占用」。";
+  }
+
+  internal const string StuckHint = "旧 Skydive 已在 Windows 内核态挂起，任何用户态程序都无法强杀。重启 Windows 可彻底释放；若录音未被占用，可点「检测捕获…」或「应急启动…」尝试仅语音/文字使用。";
+
+  internal static string StuckSummary(Bridge.Snapshot s) {
+   if (s == null || s.Exiting.Count == 0) return Reminder;
+   long threads = 0;
+   for (int i = 0; i < s.ExitingDetails.Count; i++) threads += s.ExitingDetails[i].threads;
+   if (threads > 0) {
+    return s.Exiting.Count + " 个旧进程退出码非零，合计残留 " + threads + " 个等待线程。重启 Windows 可彻底释放；请勿在 Skydive 运行时强退 ChatGPT 或分流。";
+   }
+   return s.Exiting.Count + " 个旧进程仍未完成退出。重启 Windows 可彻底释放；请勿在 Skydive 运行时强退 ChatGPT 或分流。";
   }
 
   internal const string Reminder = "旧进程可能继续占用桌面或麦克风。重开 GPT 不一定能释放它们。启动器不会自动结束应用。";

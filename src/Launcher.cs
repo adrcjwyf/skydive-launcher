@@ -18,7 +18,7 @@ using Forms = System.Windows.Forms;
 [assembly: AssemblyTitle("Skydive 启动器")]
 [assembly: AssemblyProduct("Skydive 启动器")]
 [assembly: AssemblyDescription("个人版 Skydive 托盘启动与连接检查工具")]
-[assembly: AssemblyVersion("3.6.0.0")]
+[assembly: AssemblyVersion("3.6.1.0")]
 
 namespace SkyLaunch {
  sealed class RealSystemAdapter : ISystemAdapter {
@@ -33,6 +33,9 @@ namespace SkyLaunch {
   public WindowHealth.Sample CheckVisibleWindow(int pid) { return WindowHealth.CheckVisible(pid); }
   public string Activate(bool main) { return Bridge.Activate(main); }
   public bool ReturnToSession(int pid) { return Bridge.ReturnToSession(pid); }
+  public Task<Bridge.GracefulCloseResult> CloseGracefullyAsync(int pid, int timeoutMs, CancellationToken ct) {
+   return Bridge.CloseGracefullyAsync(pid, timeoutMs, ct);
+  }
   public Task<string> StopSessionAsync(int pid, Action beforeClose, Func<bool> confirmGraceful, Func<bool> confirmForce, CancellationToken ct) {
    return Bridge.StopSessionAsync(pid, beforeClose, confirmGraceful, confirmForce, ct);
   }
@@ -115,6 +118,25 @@ namespace SkyLaunch {
    });
   }
 
+  public CloseBeforeQuitChoice ConfirmCloseSkydiveBeforeQuit(int pid) {
+   return InvokeOnUi(() => {
+    var decision = MessageBox.Show(owner,
+     "Skydive（PID " + pid + "）仍在运行。\n\n为避免在通话/控屏中途断开分流而产生残留死进程，建议先正常关闭 Skydive。\n\n「是」先释放语音连接并正常关闭 Skydive，完全退出后再停分流（推荐）。\n「否」保留 Skydive 窗口，仅退出分流和启动器。\n「取消」继续使用。",
+     "退出前先关闭 Skydive", MessageBoxButton.YesNoCancel, MessageBoxImage.Question, MessageBoxResult.Yes);
+    if (decision == MessageBoxResult.Cancel) return CloseBeforeQuitChoice.Cancel;
+    return decision == MessageBoxResult.Yes ? CloseBeforeQuitChoice.CloseSkydiveFirst : CloseBeforeQuitChoice.KeepSkydiveAndQuit;
+   });
+  }
+
+  public bool ConfirmEmergencyVoiceStart(int exitingCount, DesktopCheck.Kind displayKind) {
+   string captureNote = displayKind == DesktopCheck.Kind.Busy
+    ? "上次检测主屏捕获暂不可用（0x887A0022），本轮屏幕控制很可能不可用。"
+    : "本轮屏幕控制可能不可用，建议仅用于语音或文字对话。";
+   return InvokeOnUi(() => MessageBox.Show(owner,
+    "当前有 " + exitingCount + " 个旧 Skydive 进程尚未完成退出（已确认未占用麦克风）。\n\n" + captureNote + "\n\n仍要复用当前 ChatGPT 手动尝试启动一次吗？（结束后请优先通过「关闭 Skydive…」正常退出，以免再产生残留。）",
+    "应急启动 Skydive（仅语音/文字）", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes);
+  }
+
   public void ShowInfo(string title, string message) {
    InvokeOnUi(() => MessageBox.Show(owner, message, title, MessageBoxButton.OK, MessageBoxImage.Information));
   }
@@ -163,6 +185,7 @@ namespace SkyLaunch {
   readonly DispatcherTimer timer;
   readonly System.Drawing.Icon mark;
   readonly Logger logger;
+  readonly WpfUserPrompt userPrompt;
   readonly LauncherController controller;
   LauncherViewModel lastVm;
   volatile bool closingApp;
@@ -211,7 +234,8 @@ namespace SkyLaunch {
    menu.ShowImageMargin = false;
    tray = new Forms.NotifyIcon { Icon = mark, Text = "Skydive 启动器", ContextMenuStrip = menu };
 
-   controller = new LauncherController(new RealSystemAdapter(), new WpfUserPrompt(win, tray), logger.Write);
+   userPrompt = new WpfUserPrompt(win, tray);
+   controller = new LauncherController(new RealSystemAdapter(), userPrompt, logger.Write);
    controller.ViewModelChanged += vm => {
     if (closingApp) return;
     if (win.Dispatcher.CheckAccess()) ApplyViewModel(vm);
@@ -261,7 +285,7 @@ namespace SkyLaunch {
 
    menu.Items.Add("打开 Skydive", null, (s, e) => Launch());
    menu.Items.Add("查看状态与检查连接", null, (s, e) => { Panel(); RunSafe("check", () => controller.CheckProxyAsync()); });
-   menu.Items.Add("分流说明", null, (s, e) => { Panel(); RunSafe("options", () => controller.SecondaryActionAsync()); });
+   menu.Items.Add("分流说明", null, (s, e) => { Panel(); userPrompt.ShowOptions(); });
    menu.Items.Add(new Forms.ToolStripSeparator());
    voiceCommand = menu.Items.Add("断开本轮语音 TCP…", null, (s, e) => { Panel(); RunSafe("voice", () => controller.DisconnectVoiceAsync()); });
    stopCommand = menu.Items.Add("关闭 Skydive…", null, (s, e) => { Panel(); RunSafe("stop", () => controller.StopSkydiveAsync()); });
@@ -281,7 +305,7 @@ namespace SkyLaunch {
    };
    timer.Start();
 
-   logger.Write("tray ready 3.6.0" + (idle ? " (idle)" : ""));
+   logger.Write("tray ready 3.6.1" + (idle ? " (idle)" : ""));
    RunSafe("init", () => controller.RefreshAsync(win.IsVisible, !idle));
    if (!idle) RunSafe("check", () => controller.CheckProxyAsync());
   }

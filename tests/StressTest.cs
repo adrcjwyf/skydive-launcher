@@ -19,6 +19,10 @@ class StressTest {
   Console.WriteLine("OK " + name);
  }
 
+ static bool HasLog(List<string> logs, string needle) {
+  lock (logs) return logs.Any(l => l.Contains(needle));
+ }
+
  sealed class FakeRouteEngine : IRouteEngine {
   readonly int upstreamPort;
   readonly Func<int, int> resolver;
@@ -77,6 +81,8 @@ class StressTest {
   internal bool GracefulClose = true;
   internal bool ForceClose = false;
   internal ShutdownChoice Shutdown = ShutdownChoice.StopRouteOnly;
+  internal CloseBeforeQuitChoice CloseBeforeQuit = CloseBeforeQuitChoice.CloseSkydiveFirst;
+  internal bool EmergencyStart = true;
   internal int BalloonCount;
   internal int InfoCount;
   internal int OptionsCount;
@@ -89,6 +95,8 @@ class StressTest {
   public bool ConfirmGracefulClose(int pid) { return GracefulClose; }
   public bool ConfirmForceClose(int pid) { return ForceClose; }
   public ShutdownChoice ConfirmShutdown(bool askDriver, bool activeSky) { return Shutdown; }
+  public CloseBeforeQuitChoice ConfirmCloseSkydiveBeforeQuit(int pid) { return CloseBeforeQuit; }
+  public bool ConfirmEmergencyVoiceStart(int exitingCount, DesktopCheck.Kind displayKind) { return EmergencyStart; }
   public void ShowInfo(string title, string message) { Interlocked.Increment(ref InfoCount); }
   public void ShowOptions() { Interlocked.Increment(ref OptionsCount); }
   public void ShowBalloon(string title, string message, bool warning) {
@@ -208,6 +216,16 @@ class StressTest {
   }
 
   public bool ReturnToSession(int pid) { Interlocked.Increment(ref ReturnCalls); return ReturnOk; }
+
+  public Task<Bridge.GracefulCloseResult> CloseGracefullyAsync(int pid, int timeoutMs, CancellationToken ct) {
+   if (GracefulOutcome == Bridge.GracefulCloseResult.ExitedCleanly) {
+    lock (gate) {
+     int gpt = Snap.Gpt.Count > 0 ? Snap.Gpt[0] : 0;
+     SetGpt(gpt, 30000, true);
+    }
+   }
+   return Task.FromResult(GracefulOutcome);
+  }
 
   public Task<string> StopSessionAsync(int pid, Action beforeClose, Func<bool> confirmGraceful, Func<bool> confirmForce, CancellationToken ct) {
    if (!confirmGraceful()) return Task.FromResult<string>(null);
@@ -474,10 +492,10 @@ class StressTest {
       await c.ReadAudioAsync(true);
       sys.Mic = new Inputs.Summary { count = 1, comms = true, normal = true, endpointHash = "hashB", owners = new RecordingOwners { complete = true } };
       await c.ReadAudioAsync(true);
-      Assert(logs.Any(l => l.Contains("audio capture endpoint changed")), "S8b endpoint hash switch logged without PII");
+      Assert(HasLog(logs, "audio capture endpoint changed"), "S8b endpoint hash switch logged without PII");
       sys.MicDelayMs = 120;
       await c.ReadAudioAsync(true);
-      Assert(logs.Any(l => l.Contains("audio endpoint query exceeded limit")), "S8c slow audio query detected and recovered");
+      Assert(HasLog(logs, "audio endpoint query exceeded limit"), "S8c slow audio query detected and recovered");
       sys.MicDelayMs = 0;
 
       // Stale mic warning on exiting process
@@ -600,7 +618,7 @@ class StressTest {
      using (var c = MakeController(sys, prompt, logs)) {
       await c.LaunchAsync();
       await c.StopSkydiveAsync();
-      Assert(c.Snapshot.Sky.Count == 0 && logs.Any(l => l.Contains("gracefully")), "S16 graceful WM_CLOSE closes Skydive without force-kill");
+      Assert(c.Snapshot.Sky.Count == 0 && HasLog(logs, "gracefully"), "S16 graceful WM_CLOSE closes Skydive without force-kill");
 
       sys.GracefulOutcome = Bridge.GracefulCloseResult.StillRunning;
       await c.LaunchAsync();
@@ -608,7 +626,94 @@ class StressTest {
       Assert(c.Snapshot.Sky.Count == 1, "S16b declined second force-close prompt leaves Skydive running");
       prompt.ForceClose = true;
       await c.StopSkydiveAsync();
-      Assert(c.Snapshot.Sky.Count == 0 && logs.Any(l => l.Contains("force-stopped")), "S16c confirmed second force-close prompt terminates Skydive");
+      Assert(c.Snapshot.Sky.Count == 0 && HasLog(logs, "force-stopped"), "S16c confirmed second force-close prompt terminates Skydive");
+     }
+    }
+
+    // Scenario 17: Kernel-stuck exiting detection (by elapsed threshold and by repeated recheck)
+    {
+     var sys = MakeSystem(echoPort);
+     sys.SetGpt(2002, 40000, true);
+     for (int i = 0; i < 5; i++) sys.AddExiting(4100 + i, 5100 + i, 1, (uint)(i == 0 ? 1 : 2));
+     var prompt = new FakePrompt();
+     var logs = new List<string>();
+     using (var c = MakeController(sys, prompt, logs)) {
+      c.StuckExitThresholdMs = 5000;
+      await c.RefreshAsync(true, true);
+      Assert(c.CurrentPhase == LauncherPhase.PendingExit, "S17 fresh exiting starts as PendingExit");
+      // Repeated recheck identifies non-zero exit code + waiting threads as kernel-stuck
+      await c.PrimaryActionAsync();
+      Assert(c.CurrentPhase == LauncherPhase.StuckExiting && c.BuildViewModel().StateText == "旧进程内核挂起", "S17b recheck marks non-zero exiting processes with waiting threads as StuckExiting");
+     }
+     using (var c = MakeController(sys, prompt, logs)) {
+      c.StuckExitThresholdMs = 250;
+      await c.RefreshAsync(true, true);
+      // FakeSystem.NowMs() advances +50ms per call; subsequent refreshes push elapsed past 250ms
+      for (int i = 0; i < 4; i++) await c.RefreshAsync(true, false);
+      Assert(c.CurrentPhase == LauncherPhase.StuckExiting, "S17c elapsed threshold transitions to StuckExiting automatically");
+     }
+    }
+
+    // Scenario 18: Safe shutdown order guard ("先正常关 Skydive，再退分流")
+    {
+     var sys = MakeSystem(echoPort);
+     sys.SetGpt(2002, 40000, true);
+     sys.GracefulOutcome = Bridge.GracefulCloseResult.ExitedCleanly;
+     var prompt = new FakePrompt { CloseBeforeQuit = CloseBeforeQuitChoice.CloseSkydiveFirst, Shutdown = ShutdownChoice.StopRouteOnly };
+     var logs = new List<string>();
+     bool appShutdownCalled = false;
+     using (var c = MakeController(sys, prompt, logs)) {
+      c.RequestAppShutdown += () => { appShutdownCalled = true; };
+      await c.LaunchAsync();
+      using (var v = ConnectVoiceAndEcho(sys.LastRoute.Gate, 88)) {
+       await c.ShutdownAsync(true);
+       Assert(appShutdownCalled && !c.HasActiveRoute && c.Snapshot.Sky.Count == 0 && HasLog(logs, "closed Skydive gracefully before launcher shutdown"), "S18a shutdown closes Skydive gracefully before stopping route");
+      }
+     }
+
+     appShutdownCalled = false;
+     sys.GracefulOutcome = Bridge.GracefulCloseResult.StillRunning;
+     sys.SetGpt(2002, 40000, true);
+     using (var c = MakeController(sys, prompt, logs)) {
+      c.RequestAppShutdown += () => { appShutdownCalled = true; };
+      await c.LaunchAsync();
+      await c.ShutdownAsync(true);
+      Assert(!appShutdownCalled && c.HasActiveRoute && prompt.InfoCount >= 1, "S18b shutdown aborts safely when Skydive fails to exit gracefully");
+     }
+    }
+
+    // Scenario 19: Emergency voice/text-only launch (clean mic allowed, stale mic blocked)
+    {
+     var sys = MakeSystem(echoPort);
+     sys.DisplayKind = DesktopCheck.Kind.Busy;
+     sys.SetGpt(2002, 40000, true);
+     for (int i = 0; i < 5; i++) sys.AddExiting(4200 + i, 5200 + i, 1, 2);
+     var prompt = new FakePrompt { EmergencyStart = true };
+     var logs = new List<string>();
+     using (var c = MakeController(sys, prompt, logs)) {
+      await c.RefreshAsync(true, true);
+      await c.TestDisplayAsync();
+      var vm = c.BuildViewModel();
+      Assert(vm.RetryText == "应急启动…", "S19a busy capture + clean mic exposes emergency voice/text start");
+      await c.SecondaryActionAsync();
+      Assert(sys.ActivateSkyCalls == 1 && c.HasActiveRoute && HasLog(logs, "manual emergency voice/text start"), "S19a emergency voice/text start launches once after consent");
+     }
+
+     var sys2 = MakeSystem(echoPort);
+     sys2.DisplayKind = DesktopCheck.Kind.Busy;
+     sys2.SetGpt(2002, 40000, true);
+     for (int i = 0; i < 5; i++) sys2.AddExiting(4200 + i, 5200 + i, 1, 2);
+     var staleMic = new RecordingOwners { complete = true };
+     staleMic.Note(4200, 1, true);
+     sys2.Mic = new Inputs.Summary { count = 1, comms = true, normal = true, owners = staleMic };
+     var prompt2 = new FakePrompt { EmergencyStart = true };
+     using (var c = MakeController(sys2, prompt2, logs)) {
+      await c.RefreshAsync(true, true);
+      await c.ReadAudioAsync(true);
+      await c.TestDisplayAsync();
+      Assert(c.BuildViewModel().RetryText != "应急启动…", "S19b stale mic owner hides emergency start");
+      await c.SecondaryActionAsync();
+      Assert(sys2.ActivateSkyCalls == 0 && !c.HasActiveRoute && prompt2.OptionsCount == 1, "S19b stale mic owner blocks emergency start");
      }
     }
 
