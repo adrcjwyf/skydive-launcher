@@ -82,7 +82,9 @@ class StressTest {
   internal bool ForceClose = false;
   internal ShutdownChoice Shutdown = ShutdownChoice.StopRouteOnly;
   internal CloseBeforeQuitChoice CloseBeforeQuit = CloseBeforeQuitChoice.CloseSkydiveFirst;
-  internal bool EmergencyStart = true;
+  internal bool ContinueWithExiting = false;
+  internal int AdvicePromptCount;
+  internal ExitingAdvice LastAdvice;
   internal int BalloonCount;
   internal int InfoCount;
   internal int OptionsCount;
@@ -96,7 +98,11 @@ class StressTest {
   public bool ConfirmForceClose(int pid) { return ForceClose; }
   public ShutdownChoice ConfirmShutdown(bool askDriver, bool activeSky) { return Shutdown; }
   public CloseBeforeQuitChoice ConfirmCloseSkydiveBeforeQuit(int pid) { return CloseBeforeQuit; }
-  public bool ConfirmEmergencyVoiceStart(int exitingCount, DesktopCheck.Kind displayKind) { return EmergencyStart; }
+  public bool ConfirmLaunchWithAdvice(ExitingAdvice advice) {
+   Interlocked.Increment(ref AdvicePromptCount);
+   LastAdvice = advice;
+   return ContinueWithExiting;
+  }
   public void ShowInfo(string title, string message) { Interlocked.Increment(ref InfoCount); }
   public void ShowOptions() { Interlocked.Increment(ref OptionsCount); }
   public void ShowBalloon(string title, string message, bool warning) {
@@ -433,24 +439,71 @@ class StressTest {
      }
     }
 
-    // Scenario 4 & 10: 5 stale zombies + Capture Unavailable blocks retry -> Ready enables CheckedStart once
+    // Scenario 4, 4b, 4c, 4d: Dead/exiting zombies advise rather than hard-block
     {
      var sys = MakeSystem(echoPort);
      sys.DisplayKind = DesktopCheck.Kind.Busy;
      sys.SetGpt(2002, 40000, true);
      for (int i = 0; i < 5; i++) sys.AddExiting(4000 + i, 5000 + i, 1, 2);
-     var prompt = new FakePrompt();
+     var prompt = new FakePrompt { ContinueWithExiting = false };
      var logs = new List<string>();
      using (var c = MakeController(sys, prompt, logs)) {
       await c.LaunchAsync();
-      Assert(sys.ActivateSkyCalls == 0 && c.CurrentPhase == LauncherPhase.PendingExit, "S4 five stale zombies block blind reactivation");
+      Assert(sys.ActivateSkyCalls == 0 && c.CurrentPhase == LauncherPhase.PendingExit && prompt.AdvicePromptCount == 1, "S4 five stale zombies advise and respect user decline");
+      prompt.ContinueWithExiting = true;
+      await c.LaunchAsync();
+      Assert(sys.ActivateSkyCalls == 1 && c.HasActiveRoute && prompt.AdvicePromptCount == 2, "S4 accepting advisory lets user launch past five stale zombies");
+      // S4b: Clean exit of live session + repeat launch with same 5 exiting PIDs skips duplicate prompt
+      sys.SetGpt(2002, 40000, true);
+      for (int i = 0; i < 5; i++) sys.AddExiting(4000 + i, 5000 + i, 1, 2);
+      await c.RefreshAsync(true, true);
+      await c.EndRouteAsync();
+      await c.LaunchAsync();
+      Assert(sys.ActivateSkyCalls == 2 && c.HasActiveRoute && prompt.AdvicePromptCount == 2, "S4b same acknowledged exiting set skips duplicate prompt");
+      // S4c: A 6th unexpected exiting PID re-prompts
+      sys.SetGpt(2002, 40000, true);
+      for (int i = 0; i < 6; i++) sys.AddExiting(4000 + i, 5000 + i, 1, 2);
+      await c.RefreshAsync(true, true);
+      await c.EndRouteAsync();
+      prompt.ContinueWithExiting = false;
+      await c.LaunchAsync();
+      Assert(sys.ActivateSkyCalls == 2 && prompt.AdvicePromptCount == 3, "S4c new 6th exiting process triggers fresh advice prompt");
+     }
+
+     // S4d: GPT CLOSED + 5 dead zombies -> accepts advice, opens GPT, warms up without aborting, starts Skydive
+     var sysClosed = MakeSystem(echoPort);
+     for (int i = 0; i < 5; i++) sysClosed.AddExiting(4050 + i, 5050 + i, 1, 2);
+     var promptClosed = new FakePrompt { ContinueWithExiting = true, OpenGpt = true };
+     using (var c = MakeController(sysClosed, promptClosed, logs)) {
+      await c.LaunchAsync();
+      Assert(sysClosed.ActivateGptCalls == 1 && sysClosed.ActivateSkyCalls == 1 && c.HasActiveRoute && promptClosed.LastAdvice != null && promptClosed.LastAdvice.GptClosed, "S4d GPT closed with dead zombies opens GPT, warms up, and launches Skydive");
+     }
+    }
+
+    // Scenario 10, 10b, 10c: Capture unavailable advises and still allows launch; Ready enables direct launch
+    {
+     var sys = MakeSystem(echoPort);
+     sys.DisplayKind = DesktopCheck.Kind.Busy;
+     sys.SetGpt(2002, 40000, true);
+     for (int i = 0; i < 5; i++) sys.AddExiting(4000 + i, 5000 + i, 1, 2);
+     var prompt = new FakePrompt { ContinueWithExiting = true };
+     var logs = new List<string>();
+     using (var c = MakeController(sys, prompt, logs)) {
       await c.TestDisplayAsync();
       Assert(c.CurrentPhase == LauncherPhase.CaptureUnavailable, "S10 capture 0x887A0022 sets CaptureUnavailable");
-      sys.DisplayKind = DesktopCheck.Kind.Ready;
+      await c.PrimaryActionAsync();
+      Assert(sys.ActivateSkyCalls == 1 && c.HasActiveRoute && prompt.AdvicePromptCount == 1, "S10 busy capture advises yet permits launch on consent");
+     }
+     var sysReady = MakeSystem(echoPort);
+     sysReady.DisplayKind = DesktopCheck.Kind.Ready;
+     sysReady.SetGpt(2002, 40000, true);
+     for (int i = 0; i < 5; i++) sysReady.AddExiting(4000 + i, 5000 + i, 1, 2);
+     var promptReady = new FakePrompt { ContinueWithExiting = false };
+     using (var c = MakeController(sysReady, promptReady, logs)) {
       await c.TestDisplayAsync();
       Assert(c.CurrentPhase == LauncherPhase.ReadyForCheckedRetry, "S10b cleared capture + clean mic offers CheckedStart");
       await c.PrimaryActionAsync();
-      Assert(sys.ActivateSkyCalls == 1 && c.HasActiveRoute, "S10c explicit CheckedStart launches once");
+      Assert(sysReady.ActivateSkyCalls == 1 && c.HasActiveRoute, "S10c explicit CheckedStart launches once");
      }
     }
 
@@ -641,9 +694,10 @@ class StressTest {
       c.StuckExitThresholdMs = 5000;
       await c.RefreshAsync(true, true);
       Assert(c.CurrentPhase == LauncherPhase.PendingExit, "S17 fresh exiting starts as PendingExit");
-      // Repeated recheck identifies non-zero exit code + waiting threads as kernel-stuck
-      await c.PrimaryActionAsync();
-      Assert(c.CurrentPhase == LauncherPhase.StuckExiting && c.BuildViewModel().StateText == "旧进程内核挂起", "S17b recheck marks non-zero exiting processes with waiting threads as StuckExiting");
+      // Secondary button ("复查占用") rechecks without launching and marks non-zero exiting processes as StuckExiting
+      Assert(c.BuildViewModel().RetryText == LaunchRecovery.ActionText, "S17b secondary button shows recheck");
+      await c.SecondaryActionAsync();
+      Assert(sys.ActivateSkyCalls == 0 && c.CurrentPhase == LauncherPhase.StuckExiting && c.BuildViewModel().StateText == "旧进程内核挂起", "S17b recheck marks non-zero exiting processes with waiting threads as StuckExiting without launching");
      }
      using (var c = MakeController(sys, prompt, logs)) {
       c.StuckExitThresholdMs = 250;
@@ -682,38 +736,35 @@ class StressTest {
      }
     }
 
-    // Scenario 19: Emergency voice/text-only launch (clean mic allowed, stale mic blocked)
+    // Scenario 19: Advisory-only launch from panel (clean mic enters directly; stale mic warns yet respects override)
     {
      var sys = MakeSystem(echoPort);
-     sys.DisplayKind = DesktopCheck.Kind.Busy;
      sys.SetGpt(2002, 40000, true);
      for (int i = 0; i < 5; i++) sys.AddExiting(4200 + i, 5200 + i, 1, 2);
-     var prompt = new FakePrompt { EmergencyStart = true };
+     var prompt = new FakePrompt { ContinueWithExiting = false };
      var logs = new List<string>();
      using (var c = MakeController(sys, prompt, logs)) {
       await c.RefreshAsync(true, true);
-      await c.TestDisplayAsync();
-      var vm = c.BuildViewModel();
-      Assert(vm.RetryText == "应急启动…", "S19a busy capture + clean mic exposes emergency voice/text start");
-      await c.SecondaryActionAsync();
-      Assert(sys.ActivateSkyCalls == 1 && c.HasActiveRoute && HasLog(logs, "manual emergency voice/text start"), "S19a emergency voice/text start launches once after consent");
+      Assert(c.BuildViewModel().OpenText == LaunchRecovery.ContinueText, "S19a panel offers ContinueText on exiting zombies");
+      await c.PrimaryActionAsync();
+      Assert(prompt.AdvicePromptCount == 0 && sys.ActivateSkyCalls == 1 && c.HasActiveRoute && HasLog(logs, "advisory launch proceeded"), "S19a panel click with clean mic launches directly without extra popup");
      }
 
      var sys2 = MakeSystem(echoPort);
-     sys2.DisplayKind = DesktopCheck.Kind.Busy;
      sys2.SetGpt(2002, 40000, true);
      for (int i = 0; i < 5; i++) sys2.AddExiting(4200 + i, 5200 + i, 1, 2);
      var staleMic = new RecordingOwners { complete = true };
      staleMic.Note(4200, 1, true);
      sys2.Mic = new Inputs.Summary { count = 1, comms = true, normal = true, owners = staleMic };
-     var prompt2 = new FakePrompt { EmergencyStart = true };
+     var prompt2 = new FakePrompt { ContinueWithExiting = false };
      using (var c = MakeController(sys2, prompt2, logs)) {
       await c.RefreshAsync(true, true);
       await c.ReadAudioAsync(true);
-      await c.TestDisplayAsync();
-      Assert(c.BuildViewModel().RetryText != "应急启动…", "S19b stale mic owner hides emergency start");
-      await c.SecondaryActionAsync();
-      Assert(sys2.ActivateSkyCalls == 0 && !c.HasActiveRoute && prompt2.OptionsCount == 1, "S19b stale mic owner blocks emergency start");
+      await c.PrimaryActionAsync();
+      Assert(prompt2.LastAdvice != null && prompt2.LastAdvice.StaleMicCount == 1 && sys2.ActivateSkyCalls == 0, "S19b stale mic warns and respects user decline");
+      prompt2.ContinueWithExiting = true;
+      await c.PrimaryActionAsync();
+      Assert(sys2.ActivateSkyCalls == 1 && c.HasActiveRoute, "S19b stale mic warning is advisory and permits user override");
      }
     }
 

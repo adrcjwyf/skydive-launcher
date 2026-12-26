@@ -18,7 +18,7 @@ using Forms = System.Windows.Forms;
 [assembly: AssemblyTitle("Skydive 启动器")]
 [assembly: AssemblyProduct("Skydive 启动器")]
 [assembly: AssemblyDescription("个人版 Skydive 托盘启动与连接检查工具")]
-[assembly: AssemblyVersion("3.6.1.0")]
+[assembly: AssemblyVersion("3.6.2.0")]
 
 namespace SkyLaunch {
  sealed class RealSystemAdapter : ISystemAdapter {
@@ -128,13 +128,41 @@ namespace SkyLaunch {
    });
   }
 
-  public bool ConfirmEmergencyVoiceStart(int exitingCount, DesktopCheck.Kind displayKind) {
-   string captureNote = displayKind == DesktopCheck.Kind.Busy
-    ? "上次检测主屏捕获暂不可用（0x887A0022），本轮屏幕控制很可能不可用。"
-    : "本轮屏幕控制可能不可用，建议仅用于语音或文字对话。";
-   return InvokeOnUi(() => MessageBox.Show(owner,
-    "当前有 " + exitingCount + " 个旧 Skydive 进程尚未完成退出（已确认未占用麦克风）。\n\n" + captureNote + "\n\n仍要复用当前 ChatGPT 手动尝试启动一次吗？（结束后请优先通过「关闭 Skydive…」正常退出，以免再产生残留。）",
-    "应急启动 Skydive（仅语音/文字）", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes);
+  public bool ConfirmLaunchWithAdvice(ExitingAdvice advice) {
+   var sb = new System.Text.StringBuilder();
+   if (advice.ExitingCount > 0) {
+    sb.Append("检测到 ").Append(advice.ExitingCount).Append(" 个旧 Skydive 进程尚未完成退出");
+    if (advice.StuckCount > 0) {
+     sb.Append("（其中 ").Append(advice.StuckCount).Append(" 个疑似卡在内核等待态");
+     if (advice.LingeringThreads > 0) sb.Append("，合计 ").Append(advice.LingeringThreads).Append(" 个等待线程");
+     sb.Append("）");
+    }
+    sb.Append("。\n");
+   }
+   if (advice.ExitingCount > 0) {
+    if (advice.StaleMicCount == 0) {
+     sb.Append("• 麦克风：已确认旧进程未占用麦克风。\n");
+    } else if (advice.StaleMicCount > 0) {
+     sb.Append("• 麦克风：仍有 ").Append(advice.StaleMicCount).Append(" 个旧进程被列为正在使用麦克风（建议先将耳机静音）。\n");
+    } else {
+     sb.Append("• 麦克风：暂未能确认旧进程是否占用麦克风。\n");
+    }
+   }
+   if (advice.DisplayRecent && advice.DisplayKind == DesktopCheck.Kind.Busy) {
+    sb.Append("• 屏幕捕获：上次检测主屏捕获暂不可用（0x887A0022），控屏可能报错，但语音/文字仍可用。\n");
+   } else if (advice.DisplayRecent && advice.DisplayKind == DesktopCheck.Kind.Ready) {
+    sb.Append("• 屏幕捕获：上次检测主屏捕获接口可用。\n");
+   } else {
+    sb.Append("• 屏幕捕获：如控屏报错，可先点「检测捕获…」核对接口。\n");
+   }
+   if (advice.GptClosed) {
+    sb.Append("• ChatGPT：当前未打开，继续后将先询问是否打开 ChatGPT。\n");
+   }
+   sb.Append("\n建议方便时重启 Windows 清理残留，你现在仍可直接进入。\n是否继续启动 Skydive？");
+   MessageBoxResult def = advice.StaleMicCount > 0 ? MessageBoxResult.No : MessageBoxResult.Yes;
+   return InvokeOnUi(() => MessageBox.Show(owner, sb.ToString(),
+    "旧进程风险提醒（仅作建议）", MessageBoxButton.YesNo,
+    advice.StaleMicCount > 0 ? MessageBoxImage.Warning : MessageBoxImage.Information, def) == MessageBoxResult.Yes);
   }
 
   public void ShowInfo(string title, string message) {
@@ -305,7 +333,7 @@ namespace SkyLaunch {
    };
    timer.Start();
 
-   logger.Write("tray ready 3.6.1" + (idle ? " (idle)" : ""));
+   logger.Write("tray ready 3.6.2" + (idle ? " (idle)" : ""));
    RunSafe("init", () => controller.RefreshAsync(win.IsVisible, !idle));
    if (!idle) RunSafe("check", () => controller.CheckProxyAsync());
   }
@@ -500,7 +528,7 @@ namespace SkyLaunch {
        // across versions while stale processes still hold shared resources.
        if (!idle) {
         var state = Bridge.Inspect();
-        (panel || !state.Known || state.PauseLaunch ? show : open).Set();
+        (panel || !state.Known ? show : open).Set();
        }
        return 0;
       }

@@ -171,7 +171,7 @@ namespace SkyLaunch {
 
    internal bool CanPrepare(int existing, CheckedStart check = null) {
     if (!Known || Gpt.Count != 1) return false;
-    if (check != null) return existing == 0 && check.Matches(this);
+    if (check != null) return existing == 0 && Sky.Count == 0 && check.Matches(this);
     return existing == 0 ? Sky.Count == 0 && !PauseLaunch : Single(existing);
    }
 

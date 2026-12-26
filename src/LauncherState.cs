@@ -64,7 +64,7 @@ namespace SkyLaunch {
   bool ConfirmForceClose(int pid);
   ShutdownChoice ConfirmShutdown(bool askDriver, bool activeSky);
   CloseBeforeQuitChoice ConfirmCloseSkydiveBeforeQuit(int pid);
-  bool ConfirmEmergencyVoiceStart(int exitingCount, DesktopCheck.Kind displayKind);
+  bool ConfirmLaunchWithAdvice(ExitingAdvice advice);
   void ShowInfo(string title, string message);
   void ShowOptions();
   void ShowBalloon(string title, string message, bool warning);
@@ -153,6 +153,7 @@ namespace SkyLaunch {
   readonly Stopwatch debounce = Stopwatch.StartNew();
   readonly System.Collections.Generic.Dictionary<string, long> exitingSeenSinceMs = new System.Collections.Generic.Dictionary<string, long>(StringComparer.Ordinal);
   string lastRecheckedExitingKey = "";
+  string acknowledgedExitingKey = "";
 
   IRouteEngine route;
   HostWarmup warmup;
@@ -233,7 +234,7 @@ namespace SkyLaunch {
     var staleKeys = exitingSeenSinceMs.Keys.Where(k => !aliveKeys.Contains(k)).ToList();
     for (int i = 0; i < staleKeys.Count; i++) exitingSeenSinceMs.Remove(staleKeys[i]);
    }
-   if (s.Exiting.Count == 0) lastRecheckedExitingKey = "";
+   if (s.Exiting.Count == 0) { lastRecheckedExitingKey = ""; acknowledgedExitingKey = ""; }
   }
 
   bool IsStuckExitingLocked() {
@@ -249,11 +250,13 @@ namespace SkyLaunch {
    return false;
   }
 
-  bool CanEmergencyVoiceLocked() {
-   return !quitting && !busy && !confirming && !stoppingRoute && !closingSkydive && !testingDisplay &&
-          current.PauseLaunch && current.Gpt.Count == 1 && current.HostCreated > 0 && offeredStart == null &&
-          !current.Exiting.Any(i => current.Birth(i) <= 0) &&
-          mic.owners != null && mic.owners.complete && !mic.owners.ambiguous && mic.owners.Stale(current) == 0;
+  int CountStuckLocked(Bridge.Snapshot s) {
+   if (s == null || s.Exiting.Count == 0) return 0;
+   if (IsStuckExitingLocked()) {
+    int detailStuck = s.ExitingDetails.Count(d => d.exitCode != 0 && d.exitCode != 259 && d.threads > 0);
+    return detailStuck > 0 ? detailStuck : s.Exiting.Count;
+   }
+   return 0;
   }
 
   internal int NextIntervalMs(bool panelVisible) {
@@ -692,9 +695,8 @@ namespace SkyLaunch {
 
   internal async Task PrimaryActionAsync() {
    bool cancelWarm = false;
-   CheckedStart retry = null;
-   bool wasChecking = false;
-   bool needBusyRetry = false;
+   CheckedStart validOffer = null;
+   bool unknownState = false;
    int activeId = 0;
    bool delayed = false;
    bool multi = false;
@@ -707,8 +709,7 @@ namespace SkyLaunch {
     } else if (busy || quitting || confirming || stoppingRoute || testingDisplay || closingSkydive) {
      return;
     } else {
-     retry = offeredStart;
-     wasChecking = current.PauseLaunch || !current.Known;
+     validOffer = offeredStart;
     }
    }
    if (cancelWarm) { Publish(); return; }
@@ -717,16 +718,10 @@ namespace SkyLaunch {
 
    lock (stateLock) {
     if (quitting || busy || confirming || stoppingRoute || testingDisplay || closingSkydive) return;
-    if (!current.PauseLaunch && DesktopCheck.CanProbe(current) && display == DesktopCheck.Kind.Busy) {
-     needBusyRetry = true;
-    } else if (retry != null && retry == offeredStart && retry.Matches(current)) {
-     offeredStart = null;
-     startNew = true;
-    } else if (wasChecking || current.PauseLaunch || !current.Known) {
+    if (!current.Known) {
+     unknownState = true;
      recheckedAt = sys.LocalNow();
      nextAudio = nextSetup = DateTime.MinValue;
-     if (current.PauseLaunch) lastRecheckedExitingKey = ExitingKeySet(current);
-     notice = current.PauseLaunch ? "" : (current.Known && current.Sky.Count == 0 ? "已确认旧进程退出。现在可点击「启动 Skydive」。" : "");
     } else if (current.Sky.Count > 1) {
      multi = true;
     } else if (current.Sky.Count == 1) {
@@ -737,12 +732,15 @@ namespace SkyLaunch {
       notice = voiceNotice = "";
      }
     } else {
+     if (validOffer != null && validOffer == offeredStart && validOffer.Matches(current)) {
+      offeredStart = null;
+     } else {
+      validOffer = null;
+     }
      startNew = true;
     }
    }
 
-   if (needBusyRetry) { await TestDisplayAsync().ConfigureAwait(false); return; }
-   if (retry != null && startNew) { await LaunchCoreAsync(false, retry).ConfigureAwait(false); return; }
    if (multi) { Publish(); return; }
    if (activeId > 0) {
     if (delayed) { await ReadWindowAsync(activeId).ConfigureAwait(false); return; }
@@ -750,66 +748,48 @@ namespace SkyLaunch {
     return;
    }
    if (startNew) {
-    await LaunchCoreAsync(false, null).ConfigureAwait(false);
+    await LaunchCoreAsync(false, validOffer, true).ConfigureAwait(false);
     return;
    }
-   var ignoredAudio = ReadAudioAsync(true);
-   var ignoredSetup = ReadSetupAsync(true);
-   Publish();
+   if (unknownState) {
+    var ignoredAudio = ReadAudioAsync(true);
+    var ignoredSetup = ReadSetupAsync(true);
+    Publish();
+   }
   }
 
   internal Task SecondaryActionAsync() {
-   bool attach, emergency;
+   bool attach, recheck, blocked;
    lock (stateLock) {
     attach = CanAttachLocked();
-    emergency = !attach && CanEmergencyVoiceLocked();
+    recheck = !attach && (current.PauseLaunch || !current.Known);
+    blocked = confirming || busy || quitting || closingSkydive || stoppingRoute || testingDisplay;
    }
-   if (attach) return LaunchCoreAsync(true, null);
-   if (emergency) return EmergencyVoiceLaunchAsync();
-   bool blocked;
-   lock (stateLock) blocked = confirming || busy || quitting || closingSkydive;
+   if (attach) return LaunchCoreAsync(true, null, true);
+   if (recheck) return RecheckOccupancyAsync();
    if (!blocked) prompt.ShowOptions();
    return Task.FromResult(0);
   }
 
-  async Task EmergencyVoiceLaunchAsync() {
-   Bridge.Snapshot before;
-   DesktopCheck.Kind displayKind;
+  async Task RecheckOccupancyAsync() {
    lock (stateLock) {
-    if (!CanEmergencyVoiceLocked()) return;
-    before = current;
-    displayKind = display;
-    confirming = true;
+    if (quitting || busy || confirming || stoppingRoute || testingDisplay || closingSkydive) return;
    }
-   CheckedStart permit = null;
-   try {
-    before = await Task.Run(() => sys.Inspect()).ConfigureAwait(false);
-    lock (stateLock) {
-     current = before;
-     TrackExitingLocked(current);
-     if (!before.PauseLaunch || before.Gpt.Count != 1 || before.HostCreated <= 0) return;
+   await RefreshAsync(true, true).ConfigureAwait(false);
+   lock (stateLock) {
+    if (quitting) return;
+    recheckedAt = sys.LocalNow();
+    nextAudio = nextSetup = DateTime.MinValue;
+    if (current.PauseLaunch) {
+     lastRecheckedExitingKey = ExitingKeySet(current);
+     notice = "";
+    } else if (current.Known && current.Sky.Count == 0) {
+     notice = "已确认旧进程退出，现在可直接点击「启动 Skydive」。";
     }
-    if (!prompt.ConfirmEmergencyVoiceStart(before.Exiting.Count, displayKind)) return;
-    Inputs.Summary fresh = await CurrentInputAsync().ConfigureAwait(false);
-    Bridge.Snapshot after = await Task.Run(() => sys.Inspect()).ConfigureAwait(false);
-    lock (stateLock) {
-     current = after;
-     TrackExitingLocked(current);
-     permit = CheckedStart.OfferVoiceOnly(before, after, fresh.owners);
-     if (permit == null) {
-      notice = "会话或录音状态已变化，未启动。请先复查占用。";
-     }
-    }
-    if (permit == null) {
-     RaiseShow();
-     Publish();
-     return;
-    }
-    SafeLog("manual emergency voice/text start permit issued exiting=" + after.Exiting.Count);
-   } finally {
-    lock (stateLock) { confirming = false; }
    }
-   await LaunchCoreAsync(false, permit).ConfigureAwait(false);
+   var ignoredAudio = ReadAudioAsync(true);
+   var ignoredSetup = ReadSetupAsync(true);
+   Publish();
   }
 
   internal async Task LaunchAsync() {
@@ -821,7 +801,7 @@ namespace SkyLaunch {
     if (canShow) RaiseShow();
     return;
    }
-   await LaunchCoreAsync(false, null).ConfigureAwait(false);
+   await LaunchCoreAsync(false, null, false).ConfigureAwait(false);
   }
 
   async Task ActivateOnceAsync(bool main, CancellationToken ct) {
@@ -841,7 +821,7 @@ namespace SkyLaunch {
    SafeLog(await pending.ConfigureAwait(false));
   }
 
-  async Task<bool> WaitForHostReadyAsync(CancellationToken ct) {
+  async Task<bool> WaitForHostReadyAsync(CancellationToken ct, CheckedStart check) {
    HostWarmup local;
    lock (stateLock) {
     local = new HostWarmup();
@@ -863,7 +843,9 @@ namespace SkyLaunch {
      var snap = await Task.Run(() => sys.Inspect()).ConfigureAwait(false);
      lock (stateLock) {
       current = snap;
-      if (current.Sky.Count > 0 || current.PauseLaunch) return false;
+      TrackExitingLocked(current);
+      if (current.Sky.Count > 0) return false;
+      if (current.PauseLaunch && (check == null || !check.UserOverride || !check.MatchesExitingSubset(current))) return false;
       int host = current.Known && current.Gpt.Count == 1 ? current.Gpt[0] : 0;
       long ms = elapsed.ElapsedMilliseconds;
       if (local.Ready(host, current.GptAgeMs, current.DesktopComponentSeen, ms)) {
@@ -902,14 +884,14 @@ namespace SkyLaunch {
    Publish();
   }
 
-  internal async Task LaunchCoreAsync(bool attach, CheckedStart check) {
+  internal async Task LaunchCoreAsync(bool attach, CheckedStart check, bool fromPanel = false) {
    int existing = 0;
    CancellationToken ct;
    bool shouldProbe = false;
 
    lock (stateLock) {
     if (quitting || busy || confirming || stoppingRoute || testingDisplay || closingSkydive) return;
-    if (!attach && check == null && launched && LaunchDebounceMs > 0 && debounce.ElapsedMilliseconds < LaunchDebounceMs) {
+    if (!attach && check == null && !fromPanel && launched && LaunchDebounceMs > 0 && debounce.ElapsedMilliseconds < LaunchDebounceMs) {
      RaiseShow();
      return;
     }
@@ -920,17 +902,99 @@ namespace SkyLaunch {
    bool releaseBusyManually = true;
    try {
     Bridge.Snapshot first = await Task.Run(() => sys.Inspect()).ConfigureAwait(false);
+    bool checkAdvisory = false;
+    bool hasExiting = false;
+    bool recentBusy = false;
+    bool recentReady = false;
     lock (stateLock) {
      current = first;
-     if (check != null && !check.Matches(first)) { RaiseShow(); return; }
-     if (!attach && first.PauseLaunch && check == null) { notice = ""; RaiseShow(); return; }
-     if (!attach && check == null && first.Sky.Count == 0 && display == DesktopCheck.Kind.Busy && sys.LocalNow() - displayAt < TimeSpan.FromMinutes(2)) {
-      RaiseShow(); return;
+     TrackExitingLocked(current);
+     if (!first.Known) { RaiseShow(); return; }
+     if (check != null && !check.Matches(first)) {
+      if (fromPanel) check = null;
+      else { RaiseShow(); return; }
+     }
+     if (!attach && first.Sky.Count == 0 && check == null) {
+      hasExiting = first.PauseLaunch;
+      DateTime nowLocal = sys.LocalNow();
+      bool withinWindow = displayAt != DateTime.MinValue && nowLocal - displayAt < TimeSpan.FromMinutes(2);
+      recentBusy = display == DesktopCheck.Kind.Busy && withinWindow;
+      recentReady = display == DesktopCheck.Kind.Ready && withinWindow;
+      checkAdvisory = hasExiting || recentBusy;
      }
      if (attach) {
       if (!current.Known || current.Gpt.Count == 0 || current.Sky.Count != 1 || IsLinkedLocked()) return;
       existing = current.Sky[0];
       confirming = true;
+     }
+    }
+
+    if (checkAdvisory) {
+     bool haveFreshAudio = false;
+     Inputs.Summary freshAudio = default(Inputs.Summary);
+     if (hasExiting) {
+      freshAudio = await CurrentInputAsync().ConfigureAwait(false);
+      haveFreshAudio = true;
+      first = await Task.Run(() => sys.Inspect()).ConfigureAwait(false);
+      lock (stateLock) {
+       current = first;
+       TrackExitingLocked(current);
+       if (!first.Known) { RaiseShow(); return; }
+       hasExiting = first.PauseLaunch;
+      }
+     }
+     if (first.Sky.Count == 0 && (hasExiting || recentBusy)) {
+      ExitingAdvice advice;
+      string curKey;
+      bool cleanAndClear;
+      bool needConfirm;
+      DesktopCheck.Kind currentDisplay;
+      lock (stateLock) {
+       long threads = 0;
+       for (int i = 0; i < first.ExitingDetails.Count; i++) threads += first.ExitingDetails[i].threads;
+       int staleMicCount = 0;
+       if (hasExiting) {
+        staleMicCount = (haveFreshAudio && !freshAudio.delayed && freshAudio.owners != null &&
+                         freshAudio.owners.complete && !freshAudio.owners.ambiguous)
+         ? freshAudio.owners.Stale(first)
+         : -1;
+       }
+       currentDisplay = display;
+       advice = new ExitingAdvice {
+        ExitingCount = first.Exiting.Count,
+        StuckCount = hasExiting ? CountStuckLocked(first) : 0,
+        LingeringThreads = threads,
+        StaleMicCount = staleMicCount,
+        DisplayKind = currentDisplay,
+        DisplayRecent = recentBusy || recentReady,
+        GptClosed = first.Gpt.Count == 0
+       };
+       curKey = ExitingKeySet(first);
+       cleanAndClear = advice.StaleMicCount == 0 && !recentBusy;
+       bool alreadyAcked = hasExiting && !String.IsNullOrEmpty(curKey) && curKey == acknowledgedExitingKey;
+       needConfirm = !(cleanAndClear && (fromPanel || alreadyAcked));
+      }
+      if (needConfirm) {
+       bool agree = false;
+       RaiseShow();
+       lock (stateLock) { confirming = true; }
+       try { agree = prompt.ConfirmLaunchWithAdvice(advice); }
+       finally { lock (stateLock) { confirming = false; } }
+       if (!agree) { Publish(); return; }
+      }
+      if (hasExiting && cleanAndClear) {
+       lock (stateLock) { acknowledgedExitingKey = curKey; }
+      }
+      if (hasExiting) {
+       check = CheckedStart.AllowWithExiting(first);
+       if (check == null) {
+        lock (stateLock) { notice = "检测到多个 ChatGPT 主进程或状态异常，请先核对后再试。"; }
+        RaiseShow();
+        Publish();
+        return;
+       }
+      }
+      SafeLog("advisory launch proceeded exiting=" + advice.ExitingCount + " staleMic=" + advice.StaleMicCount + " display=" + currentDisplay + " fromPanel=" + fromPanel);
      }
     }
 
@@ -963,7 +1027,9 @@ namespace SkyLaunch {
       Bridge.Snapshot snap;
       lock (stateLock) {
        snap = current;
-       step = snap.Decide(IsLinkedLocked());
+       step = (check != null && check.UserOverride)
+        ? LaunchOrder.Decide(snap.Known, snap.Gpt.Count, snap.Sky.Count, IsLinkedLocked())
+        : snap.Decide(IsLinkedLocked());
       }
       if (step == StartStep.Unknown) throw new IOException("无法安全核实应用状态，请稍后再试。");
       if (check != null && !check.Matches(snap)) { RaiseShow(); return; }
@@ -986,21 +1052,22 @@ namespace SkyLaunch {
        lock (stateLock) { progress = "正在正常启动 ChatGPT，等它就绪后再打开 Skydive…"; }
        Publish();
        snap = await Task.Run(() => sys.Inspect()).ConfigureAwait(false);
-       lock (stateLock) { current = snap; }
-       if (snap.Sky.Count > 0 || !snap.Known || snap.PauseLaunch) { RaiseShow(); return; }
+       lock (stateLock) { current = snap; TrackExitingLocked(current); }
+       bool allowedExiting = check != null && check.UserOverride && check.MatchesExitingSubset(snap);
+       if (snap.Sky.Count > 0 || !snap.Known || (snap.PauseLaunch && !allowedExiting)) { RaiseShow(); return; }
        if (snap.Gpt.Count == 0) await ActivateOnceAsync(true, ct).ConfigureAwait(false);
       }
 
       bool needWarmup;
       lock (stateLock) {
-       needWarmup = !attach && check == null && (step == StartStep.OpenChatGPT || current.Gpt.Count != 1 || current.GptAgeMs < HostWarmup.GraceMs);
+       needWarmup = !attach && (check == null || check.UserOverride) && (step == StartStep.OpenChatGPT || current.Gpt.Count != 1 || current.GptAgeMs < HostWarmup.GraceMs);
       }
       if (needWarmup) {
-       if (!(await WaitForHostReadyAsync(ct).ConfigureAwait(false))) return;
+       if (!(await WaitForHostReadyAsync(ct, check).ConfigureAwait(false))) return;
       }
 
       snap = await Task.Run(() => sys.Inspect()).ConfigureAwait(false);
-      lock (stateLock) { current = snap; }
+      lock (stateLock) { current = snap; TrackExitingLocked(current); }
       if (!attach && (snap.Sky.Count > 0 || (snap.PauseLaunch && check == null))) { RaiseShow(); return; }
       if (!snap.CanPrepare(existing, check)) throw new IOException("会话状态已变化，请稍后查看。");
 
@@ -1052,16 +1119,22 @@ namespace SkyLaunch {
 
       if (snap.Sky.Count != 0) { RaiseShow(); return; }
       if (!snap.CanPrepare(0, check)) throw new IOException("会话已变化或检查已过期，已暂停打开 Skydive。");
-      if (check != null) {
+      if (check != null && !check.UserOverride) {
        lock (stateLock) { progress = "正在复核本次录音占用和进程状态…"; }
        Publish();
        var latest = await CurrentInputAsync().ConfigureAwait(false);
        if (latest.delayed) throw new IOException("录音设备查询较慢，已取消本次试开。");
        var verifySnap = await Task.Run(() => sys.Inspect()).ConfigureAwait(false);
-       lock (stateLock) { current = verifySnap; }
+       lock (stateLock) { current = verifySnap; TrackExitingLocked(current); }
        if (!check.Matches(verifySnap) || latest.owners == null || !latest.owners.complete ||
            latest.owners.ambiguous || latest.owners.Stale(verifySnap) > 0) {
         throw new IOException("会话或录音状态已变化，请先复查占用。");
+       }
+      } else if (check != null && check.UserOverride) {
+       var verifySnap = await Task.Run(() => sys.Inspect()).ConfigureAwait(false);
+       lock (stateLock) { current = verifySnap; TrackExitingLocked(current); }
+       if (!check.Matches(verifySnap)) {
+        throw new IOException("会话状态已变化，请先复查占用。");
        }
       }
 
@@ -1465,7 +1538,6 @@ namespace SkyLaunch {
     int staleMic = mic.owners == null ? 0 : mic.owners.Stale(current);
     bool pending = current.PauseLaunch;
     bool stuckExiting = IsStuckExitingLocked();
-    bool canEmergencyVoice = CanEmergencyVoiceLocked();
     bool canRetry = offeredStart != null;
     bool unavailable = display == DesktopCheck.Kind.Busy && !sky;
     bool available = !busy && !confirming && !stoppingRoute && !quitting && !closingSkydive;
@@ -1547,13 +1619,13 @@ namespace SkyLaunch {
     vm.HintText = busy ? progress
      : closingSkydive ? "正在请求 Skydive 正常关闭，如超时将再次询问是否强制结束。"
      : testingDisplay ? "正在检测主屏捕获接口和录音会话。不取画面、不开麦，不会自动启动应用。"
-     : staleMic > 0 ? "Windows 仍将 " + staleMic + " 个旧 Skydive 列为正在用麦克风。请先保护谈话隐私，断开语音 TCP 不会释放录音设备。"
-     : unavailable && pending && canEmergencyVoice ? "主屏捕获暂不可用（0x887A0022）。可先停止录屏或共享后复测，或点「应急启动…」尝试仅语音/文字使用。"
-     : unavailable ? "主屏捕获接口暂不可用。请先停止其他录屏或共享，再点「检测捕获」。无需反复重开 GPT。"
-     : canRetry ? "旧进程还在，但本次捕获接口可用，未发现旧录音占用。可在 60 秒内手动试开一次。"
+     : staleMic > 0 ? "建议关注：Windows 仍将 " + staleMic + " 个旧 Skydive 列为正在用麦克风。你仍可点「继续启动 Skydive」，但建议先将耳机静音。"
+     : unavailable && pending ? "上次检测主屏捕获暂不可用（0x887A0022），控屏可能报错。仍可直接点「继续启动 Skydive」进入（建议用于语音或文字）。"
+     : unavailable ? "上次检测主屏捕获暂不可用（0x887A0022）。建议先关闭其他录屏或共享再复测，但仍可直接点「继续启动 Skydive」。"
+     : canRetry ? "旧进程还在，但本次捕获接口可用且无旧录音占用。点「启动 Skydive」即可直接进入。"
      : pending && notice != "" ? notice
-     : pending && display == DesktopCheck.Kind.Ready && current.Gpt.Count == 0 ? "主屏接口可用。请先正常打开 ChatGPT，再点「检测捕获」复核。"
-     : pending && display == DesktopCheck.Kind.Ready ? "接口上次检测可用。检查已过期或会话有变化。可点「检测捕获」重新核实。"
+     : pending && display == DesktopCheck.Kind.Ready && current.Gpt.Count == 0 ? "主屏接口可用。可直接点「继续启动 Skydive」（会先提示打开 ChatGPT）。"
+     : pending && display == DesktopCheck.Kind.Ready ? "主屏接口上次检测可用。可直接点「继续启动 Skydive」，或点「复查占用」再确认。"
      : stuckExiting ? LaunchRecovery.StuckHint
      : pending ? LaunchRecovery.Prompt(current.Exiting.Count)
      : voiceNotice != "" && sys.UtcNow() < voiceNoticeUntil ? voiceNotice
@@ -1577,24 +1649,23 @@ namespace SkyLaunch {
 
     vm.OpenText = warmup != null ? "取消启动"
      : busy ? "正在打开…"
-     : canRetry ? "尝试启动一次"
-     : pending || !current.Known ? LaunchRecovery.ActionText
-     : unavailable ? "重新检测捕获…"
+     : canRetry ? "启动 Skydive"
+     : !current.Known ? "复查状态"
+     : pending || unavailable ? LaunchRecovery.ContinueText
      : health.Delayed ? "复查浮窗"
      : sky ? "返回 Skydive"
      : "启动 Skydive";
 
     vm.OpenToolTip = warmup != null ? "仅取消后续启动，保留 ChatGPT。"
-     : canRetry ? "复用已运行的 GPT，仅请求一次。若状态变化会自动取消。"
-     : pending ? "只检查占用，即使刚好释放也不会自动打开 Skydive。"
+     : pending || unavailable ? "跳过旧进程/捕获告警，直接尝试启动新会话（建议方便时重启清理）。"
      : null;
 
     vm.NoteText = frozen ? "断开语音可能中断本轮通话。强制结束 Skydive 会丢失未保存任务且可能保留系统占用。"
-     : staleMic > 0 ? "可先把耳机静音。若持续占用，确认没有通话后可在 Windows 服务中重启 Windows Audio。所有应用的声音会短暂中断。"
+     : staleMic > 0 ? "启动器不会自动重启音频服务；若持续占用且无通话，可在方便时重启 Windows Audio 或重启系统。"
      : unavailable ? "Windows 返回 0x887A0022。浮层或远程工具在运行，不代表它们就是占用者。"
-     : canRetry ? "本次检测只确认接口可以申请，不保证 Skydive 能控制屏幕。不会自动重试。"
+     : canRetry ? "本次检测只确认接口可以申请，不保证 Skydive 能控制屏幕。"
      : stuckExiting ? LaunchRecovery.StuckSummary(current)
-     : pending && recheckedAt != DateTime.MinValue ? recheckedAt.ToString("HH:mm:ss") + " 已复查。若已停止其他录屏和共享，可点「检测捕获」检查接口。"
+     : pending && recheckedAt != DateTime.MinValue ? recheckedAt.ToString("HH:mm:ss") + " 已复查。可直接点「继续启动 Skydive」，也可先点「检测捕获…」核对接口。"
      : pending ? LaunchRecovery.Reminder
      : canDrop ? voice.Detail
      : current.Exiting.Count > 0 ? "另有 " + current.Exiting.Count + " 个旧进程尚未释放。保留当前会话，不重复开启。"
@@ -1604,9 +1675,9 @@ namespace SkyLaunch {
     vm.TestDisplayEnabled = available && DesktopCheck.CanProbe(current);
     vm.OpenEnabled = warmup != null ? !warmup.Cancelled : (available && current.Sky.Count <= 1);
     vm.RetryEnabled = available;
-    vm.RetryText = CanAttachLocked() ? "启用分流" : (canEmergencyVoice ? "应急启动…" : "分流说明");
+    vm.RetryText = CanAttachLocked() ? "启用分流" : (pending || !current.Known ? LaunchRecovery.ActionText : "分流说明");
     vm.RetryToolTip = CanAttachLocked() ? "保留当前窗口，只对后续新连接使用分流。需要管理员确认。"
-     : (canEmergencyVoice ? "旧进程未占麦克风时，可经确认尝试仅语音/文字启动一次；本轮屏幕控制可能不可用。" : "查看分流范围和使用说明。");
+     : (pending || !current.Known ? "只复查进程、录音和引导状态，不启动 Skydive。" : "查看分流范围和使用说明。");
     vm.DropVoiceEnabled = canDrop && available;
     vm.StopEnabled = current.Single(id) && available;
     vm.StopText = "关闭 Skydive…";

@@ -179,28 +179,29 @@ class BuildTools {
    if(view=="Recovery"||view=="Waiting"||view=="Cleared"){
     bool waiting=view=="Waiting";
     set("State",waiting?"旧会话占麦克风":"旧进程未释放");
-    set("Hint",waiting?"仍有 2 个旧 Skydive 在使用麦克风。请先保护附近谈话隐私，再检查录音会话。":LaunchRecovery.Prompt(5));
+    set("Hint",waiting?"建议关注：Windows 仍将 2 个旧 Skydive 列为正在用麦克风。你仍可点「继续启动 Skydive」，但建议先将耳机静音。":LaunchRecovery.Prompt(5));
     set("Note",LaunchRecovery.Reminder);
     set("Flow","5 个旧进程未释放");
     set("SessionUse",waiting?"2 个旧进程仍在使用":"未发现活动录音会话");
     set("DisplayResult",DesktopCheck.Text(waiting?DesktopCheck.Kind.Untested:DesktopCheck.Kind.Busy));
     ((Button)names["TestDisplay"]).IsEnabled=true;
     set("Engine","未启用");set("Voice","暂无会话");set("Setup",SetupState.Describe(SetupState.Kind.Empty));
-    ((Button)names["Open"]).Content=LaunchRecovery.ActionText;
+    ((Button)names["Open"]).Content=LaunchRecovery.ContinueText;
     ((Button)names["Stop"]).IsEnabled=false;
-    ((Button)names["Retry"]).IsEnabled=!waiting;
+    ((Button)names["Retry"]).Content=LaunchRecovery.ActionText;
+    ((Button)names["Retry"]).IsEnabled=true;
     set("WindowReply","暂无会话");
     ((Button)names["DropVoice"]).IsEnabled=false;
    }
    if(view=="Recovery"){
-    set("Hint","主屏捕获接口暂不可用。请先停止其他录屏或共享，再点「检测捕获」。无需反复重开 GPT。");
+    set("Hint","上次检测主屏捕获暂不可用（0x887A0022），控屏可能报错。仍可直接点「继续启动 Skydive」进入（建议用于语音或文字）。");
     set("State","捕获暂不可用");
    }
    if(view=="Cleared"){
     set("State","可手动试开");
     set("DisplayResult",DesktopCheck.Text(DesktopCheck.Kind.Ready));
-    set("Hint","旧进程还在，但本次捕获接口可用，未发现旧录音占用。可在 60 秒内手动试开一次。");
-    ((Button)names["Open"]).Content="尝试启动一次";
+    set("Hint","旧进程还在，但本次捕获接口可用且无旧录音占用。点「启动 Skydive」即可直接进入。");
+    ((Button)names["Open"]).Content="启动 Skydive";
    }
    if(view=="Emergency"){
     var stuckSnap=new Bridge.Snapshot();stuckSnap.Gpt.Add(10);
@@ -212,8 +213,8 @@ class BuildTools {
     set("DisplayResult",DesktopCheck.Text(DesktopCheck.Kind.Busy));
     set("Hint",LaunchRecovery.StuckHint);
     set("Note",LaunchRecovery.StuckSummary(stuckSnap));
-    ((Button)names["Open"]).Content=LaunchRecovery.ActionText;
-    ((Button)names["Retry"]).Content="应急启动…";((Button)names["Retry"]).IsEnabled=true;
+    ((Button)names["Open"]).Content=LaunchRecovery.ContinueText;
+    ((Button)names["Retry"]).Content=LaunchRecovery.ActionText;((Button)names["Retry"]).IsEnabled=true;
     ((Button)names["TestDisplay"]).IsEnabled=true;
     ((Button)names["Stop"]).IsEnabled=false;((Button)names["DropVoice"]).IsEnabled=false;
    }
@@ -453,5 +454,22 @@ class BuildTools {
   Assert(!vPermit.Matches(vHost,60000),"OfferVoiceOnly permit expires after 60s");
   string stuckText=LaunchRecovery.StuckSummary(vHost);
   Assert(stuckText.Contains("2 个旧进程")&&stuckText.Contains("3 个等待线程"),"StuckSummary reports count and lingering threads");
+
+  // v3.6.2: CheckedStart.AllowWithExiting (advisory override)
+  var vOverride=CheckedStart.AllowWithExiting(vHost);
+  Assert(vOverride!=null&&vOverride.UserOverride&&vHost.CanPrepare(0,vOverride),"AllowWithExiting grants override with GPT open");
+  var vShrunk=new Bridge.Snapshot{HostCreated=1000};vShrunk.Gpt.Add(50);vShrunk.RecordSky(51,true,true,1,2001,1);
+  Assert(vOverride.MatchesExitingSubset(vShrunk)&&vShrunk.CanPrepare(0,vOverride),"AllowWithExiting permits shrunk exiting set");
+  var vCleared=new Bridge.Snapshot{HostCreated=1000};vCleared.Gpt.Add(50);
+  Assert(vOverride.MatchesExitingSubset(vCleared)&&vCleared.CanPrepare(0,vOverride),"AllowWithExiting permits cleared exiting set");
+  var vAdded=new Bridge.Snapshot{HostCreated=1000};vAdded.Gpt.Add(50);vAdded.RecordSky(51,true,true,1,2001,1);vAdded.RecordSky(52,true,true,1,2002,2);vAdded.RecordSky(53,true,true,1,2003,1);
+  Assert(!vOverride.Matches(vAdded)&&!vAdded.CanPrepare(0,vOverride),"AllowWithExiting rejects unexpected new exiting process");
+  var vWithLive=new Bridge.Snapshot{HostCreated=1000};vWithLive.Gpt.Add(50);vWithLive.RecordSky(51,true,true,1,2001,1);vWithLive.RecordSky(99,true,true,259,9001,4);
+  Assert(!vOverride.Matches(vWithLive)&&!vWithLive.CanPrepare(0,vOverride),"AllowWithExiting rejects live Skydive");
+  Assert(!vOverride.Matches(vHost,180000),"AllowWithExiting expires after 180s");
+  Assert(CheckedStart.AllowWithExiting(vMultiGpt)==null,"AllowWithExiting rejects multiple ChatGPT hosts");
+  var vNoGpt=new Bridge.Snapshot();vNoGpt.RecordSky(51,true,true,1,2001,1);
+  var vNoGptOverride=CheckedStart.AllowWithExiting(vNoGpt);
+  Assert(vNoGptOverride!=null&&vNoGptOverride.Matches(vNoGpt)&&vNoGptOverride.Matches(vShrunk),"AllowWithExiting allows GPT closed then warming up");
  }
 }
