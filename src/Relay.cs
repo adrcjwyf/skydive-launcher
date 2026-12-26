@@ -13,13 +13,68 @@ using System.Diagnostics;
 namespace SkyLaunch {
  internal sealed class Relay:IDisposable{
   readonly TcpListener listener;
-  readonly Func<int,bool> IsAllowed;
+  // The approved local forwarder identifies one active Skydive session.
+  readonly Func<int,int> sessionForSource;
   readonly Action<string> Log;
   readonly SemaphoreSlim slots=new SemaphoreSlim(40,40);
   readonly object gate=new object();
   readonly List<TcpClient> clients=new List<TcpClient>();
   internal readonly int port,upstream;
   internal int replied,primary,failures,active,voiceAttempts,voiceReplies;
+  internal sealed class VoiceLink {
+   internal int pid;
+   internal TcpClient source,upstream;
+   internal long lastReply,lastSent;
+   internal volatile bool manuallyClosed;
+  }
+  internal sealed class VoiceStatus {
+   internal readonly VoiceLink[] links;
+   internal readonly int pid;
+   internal readonly int seconds,sentSeconds;
+   internal static int Age(long value){
+    return value==0?-1:(int)Math.Max(0,(Stopwatch.GetTimestamp()-value)/Stopwatch.Frequency);
+   }
+   internal VoiceStatus(int owner,VoiceLink[] items) {
+    pid=owner;links=items;
+    long newest=0,sent=0;
+    foreach(var item in items){
+     newest=Math.Max(newest,Interlocked.Read(ref item.lastReply));
+     sent=Math.Max(sent,Interlocked.Read(ref item.lastSent));
+    }
+    seconds=Age(newest);sentSeconds=Age(sent);
+   }
+   internal int Count{get{return links.Length;}}
+   static string When(int age){return age<0?"暂无":age<2?"刚刚":age>3600?"超过 1 小时前":age+" 秒前";}
+   internal string Detail{get{
+    return "本轮 TCP 最近发送 "+When(sentSeconds)+"，最近收到 "+When(seconds)+"。\n仅统计经过本机中继的连接，静音或使用 UDP 时可能没有数据。";
+   }}
+   internal string Text{get{
+    if(Count==0)return "暂无 TCP 连接";
+    return Count+" 路 · "+(seconds<0?"等待回包":seconds<2?"刚收到数据":seconds>3600?"超过 1 小时无回包":seconds+" 秒前回包");
+   }}
+  }
+  readonly List<VoiceLink> voiceLinks=new List<VoiceLink>();
+  internal VoiceStatus ReadVoice(int pid){
+   lock(gate)return new VoiceStatus(pid,voiceLinks.Where(x=>x.pid==pid&&pid>0).ToArray());
+  }
+  // Only disconnect the exact channels present when the user was asked.
+  // Any new connections (including a reconnect during confirmation) survive.
+  internal int DisconnectVoice(VoiceStatus requested,int currentPid){
+   if(requested==null||currentPid<=0||requested.pid!=currentPid)return 0;
+   var closing=new List<VoiceLink>();
+   lock(gate){
+    if(closed)return 0;
+    foreach(var channel in requested.links){
+     if(channel.pid!=currentPid||!voiceLinks.Remove(channel))continue;
+     channel.manuallyClosed=true;closing.Add(channel);
+    }
+   }
+   foreach(var channel in closing){
+    try{channel.source.Close();}catch{}
+    try{channel.upstream.Close();}catch{}
+   }
+   return closing.Count;
+  }
   // Exact IPv4 addresses from OpenAI's public chatgpt-voice.json. No DNS or address ranges are added to Windows.
   static readonly HashSet<string> voice=LoadVoice();
   static HashSet<string> LoadVoice(){
@@ -37,8 +92,8 @@ namespace SkyLaunch {
   }
   internal static bool VoiceAddress(string ip){return voice.Contains(ip);}
   internal volatile bool closed;
-  internal Relay(int bind,int dest,Func<int,bool> allow,Action<string> logger) {
-   IsAllowed=allow;Log=logger;upstream=dest;
+  internal Relay(int bind,int dest,Func<int,int> resolve,Action<string> logger) {
+   sessionForSource=resolve;Log=logger;upstream=dest;
    listener=new TcpListener(IPAddress.Loopback,bind);listener.ExclusiveAddressUse=true;
    listener.Start(32);port=((IPEndPoint)listener.LocalEndpoint).Port;
    Task.Run((Func<Task>)Accept);
@@ -134,21 +189,31 @@ namespace SkyLaunch {
   static async Task Pump(Stream a,Stream b){
    try{await a.CopyToAsync(b,32768).ConfigureAwait(false);}catch{}
   }
-  async Task VoiceReturn(Stream upstreamStream,Stream downstreamStream){
-   byte[] b=new byte[8192];
-   int n=await upstreamStream.ReadAsync(b,0,b.Length).ConfigureAwait(false);
-   if(n==0)return;
-   await downstreamStream.WriteAsync(b,0,n).ConfigureAwait(false);
-   Interlocked.Increment(ref voiceReplies);Log("voice TCP server data returned");
-   await Pump(upstreamStream,downstreamStream).ConfigureAwait(false);
+  async Task VoiceTraffic(Stream input,Stream output,VoiceLink channel,bool returning){
+   byte[] b=new byte[32768];
+   try{
+    while(!closed){
+     int n=await input.ReadAsync(b,0,b.Length).ConfigureAwait(false);
+     if(n==0)return;
+     await output.WriteAsync(b,0,n).ConfigureAwait(false);
+     if(!returning){
+      Interlocked.Exchange(ref channel.lastSent,Stopwatch.GetTimestamp());continue;
+     }
+     if(Interlocked.Exchange(ref channel.lastReply,Stopwatch.GetTimestamp())==0){
+      Interlocked.Increment(ref voiceReplies);Log("voice TCP server data returned");
+     }
+    }
+   }catch(IOException){}catch(ObjectDisposedException){}
   }
   async void Handle(TcpClient c){
+   VoiceLink channel=null;
    bool counted=false,approved=false,media=false;string stage="source";
    try{
     using(c)using(var remote=new TcpClient(AddressFamily.InterNetwork)){
      int source=((IPEndPoint)c.Client.RemoteEndPoint).Port;
      int id=Sockets.Client(source,port);
-     if(id==0||!IsAllowed(id))return;
+     int session=id==0?0:sessionForSource(id);
+     if(session<=0)return;
      approved=true;
      c.NoDelay=true;c.SendTimeout=6500;c.ReceiveTimeout=6500;
      var stream=c.GetStream();stage="SOCKS";string destination=Handshake(stream);
@@ -156,6 +221,8 @@ namespace SkyLaunch {
      media=VoiceAddress(destination);
      if(media){
       host=destination;Interlocked.Increment(ref voiceAttempts);
+      channel=new VoiceLink{pid=session,source=c,upstream=remote};
+      lock(gate){if(closed)return;voiceLinks.Add(channel);}
       Log("voice endpoint matched official list");
      }else{
       stage="TLS name";host=ReadHello(stream,out hello);
@@ -170,8 +237,8 @@ namespace SkyLaunch {
      if(media){
       stage="voice";counted=true;Interlocked.Increment(ref active);
       Log("voice TCP tunnel via local Clash");
-      var returned=VoiceReturn(link,stream);
-      var done=await Task.WhenAny(Pump(stream,link),returned).ConfigureAwait(false);
+      var returned=VoiceTraffic(link,stream,channel,true);
+      var done=await Task.WhenAny(VoiceTraffic(stream,link,channel,false),returned).ConfigureAwait(false);
       await done.ConfigureAwait(false);
       return;
      }
@@ -190,18 +257,31 @@ namespace SkyLaunch {
      }else {Interlocked.Increment(ref failures);Log("Unexpected upstream response");}
      await Task.WhenAny(Pump(stream,link),Pump(link,stream)).ConfigureAwait(false);
     }
-   }catch(Exception ex){if(!closed&&approved&&!counted){Interlocked.Increment(ref failures);Log("relay "+stage+" "+ex.GetType().Name);}}
+   }catch(Exception ex){if(!closed&&approved&&!counted&&(channel==null||!channel.manuallyClosed)){Interlocked.Increment(ref failures);Log("relay "+stage+" "+ex.GetType().Name);}}
    finally{
+    lock(gate){if(channel!=null)voiceLinks.Remove(channel);clients.Remove(c);}
+    if(channel!=null&&!closed)Log("voice TCP closed ("+(channel.manuallyClosed?"manual":"normal or peer")+
+     ") last send/receive seconds="+VoiceStatus.Age(Interlocked.Read(ref channel.lastSent))+"/"+VoiceStatus.Age(Interlocked.Read(ref channel.lastReply)));
     if(counted)Interlocked.Decrement(ref active);
-    lock(gate){clients.Remove(c);}slots.Release();
+    slots.Release();
    }
   }
   public void Dispose(){
-   closed=true;listener.Stop();lock(gate){foreach(var c in clients)try{c.Close();}catch{}}
+   VoiceStatus last;TcpClient[] pending;
+   lock(gate){
+    if(closed)return;
+    closed=true;
+    last=new VoiceStatus(0,voiceLinks.ToArray());
+    voiceLinks.Clear();pending=clients.ToArray();
+   }
+   listener.Stop();
+   foreach(var c in pending)try{c.Close();}catch{}
+   foreach(var link in last.links)try{link.upstream.Close();}catch{}
+   if(last.Count>0)Log("voice TCP at route shutdown count="+last.Count+" last send/receive seconds="+last.sentSeconds+"/"+last.seconds);
   }
   internal static int Probe(StreamWriter output){
    var self=Process.GetCurrentProcess().Id;
-   using(var t=new Relay(0,Support.Target(),i=>i==self,s=>output.WriteLine("Test: "+s)))
+   using(var t=new Relay(0,Support.Target(),i=>i==self?self:0,s=>output.WriteLine("Test: "+s)))
    using(var c=new TcpClient(AddressFamily.InterNetwork)){
     c.ReceiveTimeout=9000;c.SendTimeout=8000;
     c.Connect(IPAddress.Loopback,t.port);

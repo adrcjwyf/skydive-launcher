@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 namespace SkyLaunch{
  // Read endpoint availability only. No audio client, voice stream or microphone session is opened.
  internal static class Inputs{
@@ -23,8 +24,14 @@ namespace SkyLaunch{
   }
   [DllImport("winmm.dll")]static extern uint waveInGetNumDevs();
   internal struct Summary{
-   internal int count;internal bool normal,comms;internal bool Unavailable{get{return count==0||(count>0&&!normal&&!comms);}}
-   internal string Text{get{return count<0?"暂时无法确认":count==0?"未检测到可用麦克风":!normal&&!comms?"请设置默认输入设备":count+" 个可用  ·  "+(comms?"通话输入就绪":"默认输入就绪");}}
+   internal int count;internal bool normal,comms,delayed;internal bool Unavailable{get{return count==0||(count>0&&!normal&&!comms);}}
+   internal string Text{get{return delayed?"设备查询较慢，等待 Windows":count<0?"暂时无法确认":count==0?"未检测到可用麦克风":!normal&&!comms?"请设置默认输入设备":count+" 个可用  ·  "+(comms?"通话输入就绪":"默认输入就绪");}}
+  }
+  internal static readonly Summary Delayed=new Summary{count=-1,delayed=true};
+  // Report a slow endpoint query without starting overlapping device enumerations.
+  internal static async Task<Summary> Observe(Task<Summary> query,Action onSlow,int limitMs){
+   if(!query.IsCompleted&&await Task.WhenAny(query,Task.Delay(limitMs))!=query&&!query.IsCompleted)onSlow();
+   return await query.ConfigureAwait(false);
   }
   static void Free(object o){if(o!=null&&Marshal.IsComObject(o))Marshal.ReleaseComObject(o);}
   static bool Default(IDevices d,int role){

@@ -43,7 +43,7 @@ class BuildTools {
  static void Run(){
   Art();
   var w=Launcher.MakeWindow();
-  foreach(string k in "Hide Open Check Stop Gpt Net Access Proxy State Dot When Hint Note Flow Engine Folder Retry Voice Mic Setup".Split(' '))Assert(w.FindName(k)!=null,k);
+  foreach(string k in "Hide Open Check Stop Gpt Net Access Proxy State Dot When Hint Note Flow Engine Folder Retry Voice Mic Setup WindowReply DropVoice".Split(' '))Assert(w.FindName(k)!=null,k);
   Func<string,SetupState.Kind> xml=body=>SetupState.Parse(System.Text.Encoding.UTF8.GetBytes("<plist version='1.0'><dict>"+body+"</dict></plist>"));
   Assert(SetupState.Parse(System.Text.Encoding.UTF8.GetBytes("<plist version='1.0'><dict/></plist>"))==SetupState.Kind.Empty,"empty file is not completion");
   Assert(xml("<key>skydive.bundledSetupComplete</key><true/>")==SetupState.Kind.Saved,"read completed XML");
@@ -102,6 +102,7 @@ class BuildTools {
   reused.RecordSky(105,true,true,259,100);
   Assert(reused.CanPrepare(105)&&!reused.CanPrepare(0),"a live session takes priority over stale siblings");
   CheckRecovery();
+  CheckWarmUp();
   trial.RecordSky(222,true,true,259);
   Assert(!trial.Single(102)&&!trial.CanPrepare(102)&&LaunchOrder.Decide(trial.Known,1,trial.Sky.Count,true)==StartStep.Multiple,"two live sessions protected");
   var uncertain=new Bridge.Snapshot();uncertain.Gpt.Add(1);uncertain.RecordSky(1,true,false,0);
@@ -109,6 +110,16 @@ class BuildTools {
   var spoof=new Bridge.Snapshot();spoof.Gpt.Add(1);spoof.RecordSky(1,false,true,259);
   Assert(!spoof.Known&&!spoof.CanPrepare(1),"matching name alone does not count");
   Assert(new Inputs.Summary{count=0}.Unavailable,"detect no input without recording");
+  var device=new System.Threading.Tasks.TaskCompletionSource<Inputs.Summary>();
+  bool slow=false;
+  var probe=Inputs.Observe(device.Task,()=>slow=true,0);
+  Assert(slow&&!probe.IsCompleted,"slow device enumeration remains a single outstanding read");
+  Assert(!Inputs.Delayed.Unavailable&&Inputs.Delayed.Text.Contains("较慢"),"slow device query is distinct from an absent microphone");
+  device.SetResult(new Inputs.Summary{count=1,comms=true});
+  Assert(probe.GetAwaiter().GetResult().comms,"a recovered device read replaces the delay warning");
+  slow=false;
+  Inputs.Observe(device.Task,()=>slow=true,0).GetAwaiter().GetResult();
+  Assert(!slow,"a prompt endpoint result does not show a delay");
   string expected=Path.Combine(Route.Root,"WinDivert64.sys");
   Assert(DriverCleanup.Classify(null,0,0,0,expected)==DriverCleanup.Kind.Missing,"driver absent");
   Assert(DriverCleanup.Classify(@"\??\"+expected,1,4,1,expected)==DriverCleanup.Kind.Own,"temporary driver matches");
@@ -136,18 +147,21 @@ class BuildTools {
   bool refused=false;try{Bridge.StopOne(self,()=>false).GetAwaiter().GetResult();}catch(InvalidOperationException){refused=true;}
   Assert(refused,"reject unrelated process without termination");
   var el=(FrameworkElement)w.Content;
-  var names=new Dictionary<string,object>();foreach(string key in "Hide Open Check Stop Gpt Net Access Proxy State Dot When Hint Note Flow Engine Folder Retry Voice Mic Setup".Split(' '))names[key]=w.FindName(key);
+  var names=new Dictionary<string,object>();foreach(string key in "Hide Open Check Stop Gpt Net Access Proxy State Dot When Hint Note Flow Engine Folder Retry Voice Mic Setup WindowReply DropVoice".Split(' '))names[key]=w.FindName(key);
   w.Content=null;
-  foreach(string view in new[]{"Panel","PanelFail","Recovery","Waiting"}){
+  foreach(string view in new[]{"Panel","PanelFail","Recovery","Waiting","Warming","Stalled"}){
    bool fail=view=="PanelFail";
    Action<string,string> set=(key,value)=>((TextBlock)names[key]).Text=value;
    set("Hint",fail?"Skydive 正在运行。可直接返回当前窗口，或为新连接启用分流。现有连接会保留。":"已启用新连接分流，现有会话已保留。未连接时可在 Skydive 内重试。");
-   set("Mic",fail?"未检测到可用麦克风":"1 个可用  ·  通话输入就绪");set("Voice",fail?"未观察到备用连接":"已收到语音服务器数据");set("Flow",fail?"等待外部连接":"已收到主站 TLS 响应");set("Engine","仅 Skydive  ·  便携模式");set("Gpt","已运行  ·  PID 10000");set("Proxy","本机代理  ·  18080");set("Net",fail?"连接超时":"可访问  ·  HTTP 200  ·  1357 ms");
+   set("Mic",fail?"未检测到可用麦克风":"1 个可用  ·  通话输入就绪");set("Flow",fail?"等待外部连接":"已收到主站 TLS 响应");set("Engine","仅 Skydive  ·  便携模式");set("Gpt","已运行  ·  PID 10000");set("Proxy","本机代理  ·  18080");set("Net",fail?"连接超时":"可访问  ·  HTTP 200  ·  1357 ms");
    set("State",fail?"已打开":"主站有响应");set("Access","录屏 允许   ·   麦克风 允许");
    set("Setup",SetupState.Describe(fail?SetupState.Kind.Empty:SetupState.Kind.Saved));
-   set("When","16:30:00 检查");set("Note","网站检测只验证 Clash。主程序一栏只统计 Skydive 自己的 TCP 连接，不含子进程和语音媒体。");
-   ((Button)names["Open"]).Content=fail?"返回 Skydive":"启动 Skydive";
+   set("When","16:30:00 检查");set("Note",fail?"网站检测只验证本机代理。它不能保证 Skydive 会话或语音正常。":"本轮 TCP 最近发送 刚刚，最近收到 刚刚。\n仅统计经过本机中继的连接，静音或使用 UDP 时可能没有数据。");
+   ((Button)names["Open"]).Content="返回 Skydive";
    ((Button)names["Retry"]).Content=fail?"启用分流":"分流说明";
+   set("WindowReply",fail?"暂时无法确认":"已响应  ·  12 ms");
+   set("Voice",fail?"暂无 TCP 连接":"2 路 · 刚收到数据");
+   ((Button)names["DropVoice"]).IsEnabled=!fail;
    if(view=="Recovery"||view=="Waiting"){
     bool waiting=view=="Waiting";
     set("State",waiting?"等待退出":"旧会话未退出");
@@ -156,8 +170,28 @@ class BuildTools {
     set("Flow","已关窗口  ·  2 个进程退出中");
     set("Engine","未启用");set("Voice","暂无会话");set("Setup",SetupState.Describe(SetupState.Kind.Empty));
     ((Button)names["Open"]).Content=waiting?"取消等待":LaunchRecovery.ActionText;
-    ((Button)names["Stop"]).Content="结束当前会话…";((Button)names["Stop"]).IsEnabled=false;
+    ((Button)names["Stop"]).IsEnabled=false;
     ((Button)names["Retry"]).IsEnabled=!waiting;
+    set("WindowReply","暂无会话");
+    ((Button)names["DropVoice"]).IsEnabled=false;
+   }
+   if(view=="Warming"){
+    set("State","正在打开");set("Flow","尚未启动");set("Engine","未启用");
+    set("Voice","暂无会话");set("WindowReply","暂无会话");
+    set("Hint","正在等待 ChatGPT 初始化，已等 12 秒。可取消后续启动，ChatGPT 会保留。");
+    set("Note","语音也可能使用 UDP。没有观察到 TCP 连接时，请以实际回复为准。");
+    ((Button)names["Open"]).Content="取消启动";
+    ((Button)names["Stop"]).IsEnabled=((Button)names["Retry"]).IsEnabled=((Button)names["DropVoice"]).IsEnabled=false;
+   }
+   if(view=="Stalled"){
+    set("Mic",Inputs.Delayed.Text);
+    set("WindowReply","连续 3 次无响应");set("State","浮窗无响应");
+    set("Voice","2 路 · 128 秒前回包");
+    set("Hint","浮窗连续多次未响应。可以先断开语音 TCP，再回到 Skydive 重试。仍无响应时可只结束本轮 Skydive。");
+    set("Note","断开语音可能中断本轮通话。只结束 Skydive 会丢失未保存的任务，请先确认。");
+    ((Button)names["Stop"]).Content="只结束 Skydive…";((Button)names["Stop"]).IsEnabled=true;
+    ((Button)names["Open"]).Content="复查浮窗";
+    ((Button)names["Retry"]).IsEnabled=true;
    }
    var root=new Border{Background=w.Background,Resources=w.Resources,Child=el};root.SetValue(Control.FontFamilyProperty,w.FontFamily);root.SetValue(Control.FontSizeProperty,w.FontSize);root.SetValue(Control.ForegroundProperty,w.Foreground);
    root.Measure(new Size(488,656));root.Arrange(new Rect(0,0,488,656));root.UpdateLayout();
@@ -166,8 +200,43 @@ class BuildTools {
    var label=new TextBlock{Text=(string)button.Content,FontFamily=button.FontFamily,FontSize=button.FontSize,FontWeight=button.FontWeight};
    label.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
    Assert(label.DesiredSize.Width<=button.ActualWidth-button.Padding.Left-button.Padding.Right,view+" primary action fits");
+   var voice=(TextBlock)names["Voice"];
+   var full=new TextBlock{Text=voice.Text,FontSize=voice.FontSize,FontWeight=voice.FontWeight,FontFamily=voice.FontFamily};
+   full.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+   Assert(full.DesiredSize.Width<=voice.ActualWidth+1&&((Button)names["DropVoice"]).ActualWidth>=60,view+" voice status fits next to action");
    File.WriteAllBytes(view+".png",Render(root,488,656));root.Child=null;
   }
+ }
+ static void CheckWarmUp(){
+  var boot=new HostWarmup();
+  bool tooEarly=false;
+  for(int i=0;i<10;i++)tooEarly|=boot.Ready(321,i*400,false,i*400);
+  Assert(!tooEarly,"cold host must not activate at the observed four-second race");
+  var early=new HostWarmup();
+  early.Ready(321,0,true,0);
+  Assert(!early.Ready(321,4100,true,4100),"early companion process is not sufficient for immediate activation");
+  Assert(early.Ready(321,10000,true,10000),"a stable early companion avoids the full fallback wait");
+  Assert(!boot.Ready(321,19800,true,19800),"a newly observed desktop component needs time to settle");
+  Assert(boot.Ready(321,21700,true,21700),"cold start continues after initialization settles");
+  boot=new HostWarmup();
+  Assert(boot.Ready(417,60000,false,0),"running ChatGPT has no cold-start delay");
+  boot=new HostWarmup();
+  Assert(!boot.Ready(417,20,false,0)&&boot.Ready(417,22500,false,22500),"optional component cannot block launch forever");
+  boot=new HostWarmup();
+  boot.Ready(417,100,true,0);
+  Assert(!boot.Ready(418,400,true,6000),"replacement host cannot inherit the previous readiness");
+  Assert(!boot.Ready(0,36000,true,26000),"missing or ambiguous host can never become ready");
+  boot=new HostWarmup();
+  boot.Ready(419,2000,true,2000);boot.Ready(419,2400,false,2400);
+  Assert(!boot.Ready(419,6000,true,6000),"a disappearing initialization hint must be checked again");
+  boot.Cancel(false,false);
+  Assert(boot.Cancelled&&!boot.Quit&&!boot.Ready(419,32000,true,32000),"cancelled warmup must never activate an app");
+  boot=new HostWarmup();
+  boot.Cancel(true,true);
+  Assert(boot.Cancelled&&boot.Quit&&boot.Interactive&&!boot.Ready(1,32000,false,32000),"tray exit while warming cancels activation and keeps the normal exit confirmation");
+  boot=new HostWarmup();
+  boot.Cancel(true,false);
+  Assert(boot.Cancelled&&boot.Quit&&!boot.Interactive,"noninteractive launcher exit can cancel startup too");
  }
  static void CheckRecovery(){
   var old=new Bridge.Snapshot();old.Gpt.Add(120);old.RecordSky(132,true,true,1,120);

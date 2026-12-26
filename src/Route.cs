@@ -53,10 +53,10 @@ namespace SkyLaunch{
   internal int Pid{get{return owner==null?0:owner.Id;}}
   internal bool Alive{get{try{return owner!=null&&!owner.HasExited;}catch{return false;}}}
   internal Route(Action<string> logger){log=logger;}
-  bool Approved(int id){
-   if(id<=0||id!=Pid||!Alive||!String.Equals(Support.Image(id),Cli,StringComparison.OrdinalIgnoreCase))return false;
+  int SessionForSource(int id){
+   if(id<=0||id!=Pid||!Alive||!String.Equals(Support.Image(id),Cli,StringComparison.OrdinalIgnoreCase))return 0;
    var s=Bridge.Inspect();
-   return s.Known&&s.Sky.Count==1;
+   return s.Known&&s.Sky.Count==1?s.Sky[0]:0;
   }
   internal void Prepare(){
    Verify();
@@ -71,7 +71,7 @@ namespace SkyLaunch{
    opened.Add(new FileStream(Profile,FileMode.Open,FileAccess.Read,FileShare.Read));
    Verify();
    if(File.ReadAllText(Profile)!=profile)throw new IOException("分流规则校验失败。");
-   gate=new Relay(Port,upstream,Approved,log);
+   gate=new Relay(Port,upstream,SessionForSource,log);
    log("verified local components and Skydive-only policy; listener "+Port+" -> "+upstream);
   }
   internal async Task Start(int existing){

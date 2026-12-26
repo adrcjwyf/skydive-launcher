@@ -25,7 +25,8 @@ $references = @(
 
 $sources = @(
     'Launcher.cs', 'SystemChecks.cs', 'Support.cs', 'Connections.cs', 'Relay.cs',
-    'Route.cs', 'AudioCheck.cs', 'DriverCleanup.cs', 'SetupState.cs', 'LaunchRecovery.cs'
+    'Route.cs', 'AudioCheck.cs', 'DriverCleanup.cs', 'SetupState.cs', 'LaunchRecovery.cs',
+    'WindowHealth.cs'
 ) | ForEach-Object { Join-Path $src $_ }
 
 $flags = @('/nologo', '/codepage:65001', '/utf8output', '/platform:x64')
@@ -36,7 +37,7 @@ $manifest = '/win32manifest:' + (Join-Path $src 'App.manifest')
 # Render the icon off screen and run local checks before building the app.
 Push-Location -LiteralPath $obj
 try {
-    foreach ($name in @('BuildTools', 'VoiceTest')) {
+    foreach ($name in @('BuildTools', 'VoiceTest', 'WindowTest')) {
         $testSource = Join-Path $tests ($name + '.cs')
         $testExe = Join-Path $obj ($name + '.exe')
         & $compiler @flags "/out:$testExe" @references "/main:$name" $testSource @sources $ranges $panel

@@ -1,6 +1,28 @@
 using System;
 
 namespace SkyLaunch {
+ internal sealed class HostWarmup {
+  internal const int GraceMs=22000;
+  int host;
+  long since,seen=-1;
+  internal bool Cancelled{get;private set;}
+  internal bool Quit{get;private set;}
+  internal bool Interactive{get;private set;}
+  internal void Cancel(bool exit,bool interactive){
+   Cancelled=true;
+   if(exit){Quit=true;Interactive|=interactive;}
+  }
+  internal bool Ready(int pid,long ageMs,bool desktopReady,long nowMs){
+   if(Cancelled)return false;
+   if(host!=pid){host=pid;since=nowMs;seen=-1;}
+   if(pid<=0)return false;
+   if(ageMs>=GraceMs||nowMs-since>=GraceMs)return true;
+   if(!desktopReady){seen=-1;return false;}
+   if(seen<0)seen=nowMs;
+   // An early helper can exist while the host is still initializing.
+   return Math.Max(ageMs,nowMs-since)>=8000&&nowMs-since>=2400&&nowMs-seen>=1600;
+  }
+ }
  internal enum RecoveryStep { Waiting, Resume, Stopped, Expired }
 
  internal sealed class LaunchRecovery {

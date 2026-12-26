@@ -61,6 +61,8 @@ namespace SkyLaunch {
   internal class Snapshot {
    internal readonly List<int> Gpt=new List<int>(),Sky=new List<int>(),Exiting=new List<int>();
    readonly List<int> exitingParents=new List<int>();
+   internal long GptAgeMs=-1;
+   internal bool DesktopComponentSeen;
    internal bool Known=true;
    // A terminating process can still be enumerated while Windows drains I/O.
    // Do not classify by CPU time, age, thread count, parent loss, or window visibility.
@@ -82,9 +84,17 @@ namespace SkyLaunch {
    int n=4096;var path=new StringBuilder(n);
    return QueryFullProcessImageName(h,0,path,ref n)&&path.ToString().EndsWith(leaf,StringComparison.OrdinalIgnoreCase);
   }
-  static bool IsParent(int id) {
+  static bool IsParent(int id,out long ageMs) {
+   ageMs=-1;
    IntPtr h=OpenProcess(0x1000,false,id);
-   try{uint code;return Official(h,@"\app\ChatGPT.exe")&&GetExitCodeProcess(h,out code)&&code==259;} finally {if(h!=IntPtr.Zero)CloseHandle(h);}
+   try{
+    uint code;
+    if(!Official(h,@"\app\ChatGPT.exe")||!GetExitCodeProcess(h,out code)||code!=259)return false;
+    long created,exit,kernel,user;
+    if(GetProcessTimes(h,out created,out exit,out kernel,out user))
+     ageMs=Math.Max(0,(DateTime.UtcNow.ToFileTimeUtc()-created)/TimeSpan.TicksPerMillisecond);
+    return true;
+   }finally {if(h!=IntPtr.Zero)CloseHandle(h);}
   }
   sealed class ExitSignal:WaitHandle {
    internal ExitSignal(IntPtr handle){
@@ -121,7 +131,7 @@ namespace SkyLaunch {
   }
   const string SkyPath=@"\app\resources\skydive\Skydive.exe";
   internal static Snapshot Inspect() {
-   var s=new Snapshot();var candidates=new List<Entry>();var mains=new List<Entry>();
+   var s=new Snapshot();var candidates=new List<Entry>();var mains=new List<Entry>();var companions=new List<Entry>();
    IntPtr h=CreateToolhelp32Snapshot(2,0);
    if(h==new IntPtr(-1)){s.Known=false;return s;}
    try{
@@ -129,12 +139,21 @@ namespace SkyLaunch {
     if(!Process32First(h,ref e)){s.Known=false;return s;}
     do{
      bool sky=String.Equals(e.exe,"Skydive.exe",StringComparison.OrdinalIgnoreCase);
-     if(!sky&&!String.Equals(e.exe,"ChatGPT.exe",StringComparison.OrdinalIgnoreCase))continue;
+     bool companion=String.Equals(e.exe,"codex-computer-use-swift.exe",StringComparison.OrdinalIgnoreCase);
+     if(!sky&&!companion&&!String.Equals(e.exe,"ChatGPT.exe",StringComparison.OrdinalIgnoreCase))continue;
      uint session;if(!ProcessIdToSessionId(e.pid,out session)||session!=Session)continue;
-     if(sky)candidates.Add(e);else mains.Add(e);
+     if(sky)candidates.Add(e);else if(companion)companions.Add(e);else mains.Add(e);
     }while(Process32Next(h,ref e));
    }finally{CloseHandle(h);}
-   foreach(var p in mains)if(!mains.Any(x=>x.pid==p.parent)&&IsParent((int)p.pid)) s.Gpt.Add((int)p.pid);
+   foreach(var p in mains){
+    long age;
+    if(!mains.Any(x=>x.pid==p.parent)&&IsParent((int)p.pid,out age)){
+     s.Gpt.Add((int)p.pid);s.GptAgeMs=age;
+    }
+   }
+   // A startup timing hint from the same process snapshot, never a dependency.
+   // Do not open, start, stop or interact with any desktop helper.
+   s.DesktopComponentSeen=s.Gpt.Count==1&&companions.Any(x=>x.parent==(uint)s.Gpt[0]);
    foreach(var p in candidates) {
     IntPtr probe=OpenProcess(0x1000,false,(int)p.pid);
     try{
@@ -172,7 +191,7 @@ namespace SkyLaunch {
     if(WaitForSingleObject(h,0)==0||GetExitCodeProcess(h,out code)&&code!=259)return true;
     if(!Inspect().Single(pid)||!TerminateProcess(h,1))throw new InvalidOperationException("Windows 未允许结束当前进程。已保留其他应用。");
     uint result=await Task.Run(()=>WaitForSingleObject(h,3000));
-    if(result!=0)throw new InvalidOperationException("Windows 仍在处理退出。已停止重复尝试，旧会话不会阻挡新会话。");
+    if(result!=0)throw new InvalidOperationException("已发出结束请求，Windows 尚未完成退出。请不要反复结束。ChatGPT 已保留，稍后可回到面板查看状态。");
     return true;
    }finally{CloseHandle(h);}
   }
